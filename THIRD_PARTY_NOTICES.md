@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-PixelBoard Mozkey incorporates or builds upon the following third-party open-source projects:
+Panta incorporates or builds upon the following third-party open-source projects:
 
 ---
 

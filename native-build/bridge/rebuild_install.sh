@@ -1,5 +1,5 @@
 #!/bin/bash
-# Rebuilds libmozkey.so in the mozkey-build container, repackages PixelBoard Mozkey and installs it.
+# Rebuilds libmozkey.so in the mozkey-build container, repackages Panta and installs it.
 set -euo pipefail
 export MSYS_NO_PATHCONV=1
 HERE="$(cd "$(dirname "$0")" && pwd -W)"

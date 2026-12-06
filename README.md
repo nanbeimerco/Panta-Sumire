@@ -1,6 +1,8 @@
 <div align="center">
 
-# PixelBoard Mozkey
+<img src="branding/icon_science_c.svg" width="96" height="96" alt="Panta icon" />
+
+# Panta
 
 **PixelBoard（Gboard Mod）の日本語変換エンジンを、ローカル AI 補正（Zenz）付き Mozkey に差し替えた Android キーボード**
 
@@ -15,7 +17,7 @@
 
 ## 概要
 
-**PixelBoard Mozkey** は、Gboard 拡張 Mod である [PixelBoard](https://github.com/Akshayykadam/PixelBoard) に、Mozc ベースの日本語入力ソフトウェア [Mozkey](https://github.com/koyasi777/mozkey)（ライブ変換 + オンデバイス AI 文脈補正 **Zenz**）を移植・統合した Android 用 IME プロジェクトです。
+**Panta** は、Gboard 拡張 Mod である [PixelBoard](https://github.com/Akshayykadam/PixelBoard) に、Mozc ベースの日本語入力ソフトウェア [Mozkey](https://github.com/koyasi777/mozkey)（ライブ変換 + オンデバイス AI 文脈補正 **Zenz**）を移植・統合した Android 用 IME プロジェクトです。
 
 Gboard / PixelBoard の打ちやすさ・Voice Typing・AI Writing Tools・Material 3 Expressive デザインをそのまま活かしつつ、日本語入力エンジンだけを `MozcJni` フック経由で Mozkey へ置き換えて動作します。
 
@@ -47,7 +49,7 @@ Gboard / PixelBoard の打ちやすさ・Voice Typing・AI Writing Tools・Mater
 - `InputConnection` をラップして `onUpdateSelection` の整合性を保つことで、Android の編集欄に下線付き未確定文字列を残さず直接文字を書き出しながら、文節タップや再変換・追記を継続可能
 
 ### 5. Mozkey 専用設定画面（`Mozkey 設定`）
-- PixelBoard の設定一覧（「詳細設定」の直後）に **`Mozkey 設定`** エントリーを追加
+- 設定一覧（「詳細設定」の直後）に **`Mozkey 設定`** エントリーを追加
 - 上段ストリップ表示（候補欄の自動非表示、最大行数）、ライブ変換開始文字数、句読点・記号スタイル、Shift 切り替え、自動変換 / 直接確定文字、学習制御、予測・特殊変換、Zenz 詳細パラメータを設定可能
 
 ### 6. PixelBoard ベース機能 & 内蔵テーマ
@@ -58,9 +60,9 @@ Gboard / PixelBoard の打ちやすさ・Voice Typing・AI Writing Tools・Mater
 
 ## インストール方法（ビルド済み APK を使う場合）
 
-1. [GitHub Releases](https://github.com/nanbeimerco/PixelBoard-Mozkey/releases) から最新の `PixelBoard-Mozkey.apk` をダウンロードします。
+1. [GitHub Releases](https://github.com/nanbeimerco/PixelBoard-Mozkey/releases) から最新の `Panta-vX.Y.Z.apk` をダウンロードします。
 2. 端末にインストールします（別パッケージ ID のため、既存の Gboard を上書きせず共存できます）。
-3. Android の **設定 → システム → キーボード → 画面キーボード** から本アプリを有効化し、入力切り替えで選択します。
+3. Android の **設定 → システム → キーボード → 画面キーボード** から **Panta** を有効化し、入力切り替えで選択します。
 4. （任意）キーボードの設定メニュー内の **「Mozkey 設定」** から、ライブ変換や **Zenz（AI による変換補正）** を好みに合わせて有効化・調整してください。
 
 > [!IMPORTANT]
@@ -71,7 +73,9 @@ Gboard / PixelBoard の打ちやすさ・Voice Typing・AI Writing Tools・Mater
 ## リポジトリ構成 & アーキテクチャ概要
 
 ```text
-PixelBoard-Mozkey/
+Panta/
+  ├── branding/
+  │     └── icon_science_c.svg        # Panta アプリアイコン SVG
   ├── patches/
   │     ├── mozkey.patch              # koyasi777/mozkey への Android / Bridge 対応差分
   │     └── pixelboard.patch          # Akshayykadam/PixelBoard へのパッケージ変更差分
@@ -86,13 +90,16 @@ PixelBoard-Mozkey/
               ├── build_patched.sh
               ├── rebuild_install.sh
               ├── java/dev/mozkey/bridge/   # MozkeyBridge / SegmentStrip / SoftCommit / Settings
-              ├── tool/                     # InjectBridge / AddSettingsEntry / AddTheme 等
-              ├── icon/                     # 設定アイコンリソース
+              ├── tool/                     # InjectBridge / AddSettingsEntry / AddTheme / RebrandApp 等
+              ├── icon/                     # 設定アイコン & アプリアイコン生成スクリプト
               └── theme/make_theme.py       # Science テーマ生成スクリプト
 ```
 
 ```text
 PixelBoard.apk (Gboard + PixelBoard patches)
+  ├── Rebranding & Adaptive Icon (RebrandApp / make_app_icon.py)
+  │     ├── App Name: Panta / Panta Settings / Panta Spell Checker
+  │     └── Launcher Icon: branding/icon_science_c.svg (5-density WebP + Monochrome Vector)
   ├── DEX Patch (InjectBridge)
   │     ├── MozcJni.a()                         ──▶ MozkeyBridge.bind()  (エンジン差し替え)
   │     ├── LatinIME.getCurrentInputConnection()──▶ SoftCommit.wrap()
@@ -103,7 +110,7 @@ PixelBoard.apk (Gboard + PixelBoard patches)
   │     ├── SoftCommit.java            (ソフト確定 InputConnectionWrapper)
   │     └── Settings.java / SettingsActivity.java (設定 UI & config 反映)
   └── Bundled Assets (assets/mozkey/)
-        ├── libmozkey.so               (Mozkey + Mozc JNI エンジン / arm64-v8a)
+        ├── libmozkey.so               (Mozkey + Mozc JNI エンジン / arm64-v8a / stripped)
         ├── mozc.data                  (OSS 変換辞書データ)
         ├── libzenz.so                 (llama.cpp ベース推論ライブラリ)
         └── zenz.gguf                  (Zenz 量子化モデル)
@@ -117,7 +124,7 @@ PixelBoard.apk (Gboard + PixelBoard patches)
 - **OS**: Linux / Windows（Git Bash または WSL）
 - **Docker**: `libmozkey.so` および `mozc.data` の Bazel ビルド用
 - **Android SDK / NDK**: Platform Android 36、Build-Tools `36.1.0`、NDK `29.0.14206865`、CMake `3.22.1`
-- **Java (JDK 11+) / Python 3**
+- **Java (JDK 11+) / Python 3（Pillow）**
 - **用意が必要な外部ソース・ファイル**（本リポジトリには含まれません）:
   - [koyasi777/mozkey](https://github.com/koyasi777/mozkey)（`mozkey-main/mozkey-main/` に配置し、`patches/mozkey.patch` を適用）
   - [Akshayykadam/PixelBoard](https://github.com/Akshayykadam/PixelBoard)（`PixelBoard-main/PixelBoard-main/` に配置し、`patches/pixelboard.patch` を適用）
@@ -155,12 +162,12 @@ PixelBoard.apk (Gboard + PixelBoard patches)
 4. **PixelBoard ベース APK の生成**
    `PixelBoard-main/PixelBoard-main` 配下でベースとなる `output/PixelBoard.apk` をビルドします。
 
-5. **Mozkey ブリッジ注入・再パッケージング**
+5. **Panta ブリッジ注入・リブランディング・再パッケージング**
    ```bash
-   # 例: PixelBoard-Mozkey-v1.0.3.apk を生成（既存 APK は上書きされません）
-   bash native-build/bridge/build_patched.sh v1.0.3
+   # 例: Panta-v1.0.4.apk を生成（既存 APK は上書きされません）
+   bash native-build/bridge/build_patched.sh v1.0.4
    ```
-   成功すると `native-build/bridge/out/PixelBoard-Mozkey-v1.0.3.apk` が生成されます。
+   成功すると `native-build/bridge/out/Panta-v1.0.4.apk` が生成されます。
    （ベース動作確認バージョン: Gboard `18.6.9.1002251336-release-arm64-v8a` / PixelBoard `1.3.7`）
 
 > [!TIP]

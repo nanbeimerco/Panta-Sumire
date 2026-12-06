@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds "PixelBoard Mozkey": the PixelBoard APK with Gboard's Japanese engine replaced by Mozkey.
+# Builds "Panta": the PixelBoard APK with Gboard's Japanese engine replaced by Mozkey.
 #  1. PixelBoard-main/build output (output/PixelBoard.apk) must exist.
 #  2. Adds MozkeyBridge (dex), libmozkey.so and mozc.data, and injects bind() into MozcJni.
 set -euo pipefail
@@ -12,10 +12,11 @@ BT="$SDK/build-tools/36.1.0"
 PATCHER="$PB/tools/patcher.jar"
 OUT="$HERE/out"
 VERSION="${1:-}"
-APK_NAME="PixelBoard-Mozkey${VERSION:+-$VERSION}.apk"
+APK_NAME="Panta${VERSION:+-$VERSION}.apk"
+APP_ICON_SVG="$ROOT/branding/icon_science_c.svg"
 ZENZ_LIB="$HERE/../zenz/libzenz.so"
 ZENZ_MODEL="$ROOT/mozkey-main/mozkey-main/src/win32/installer/zenz_runtime/models/zenz-v3.2-small-Q5_K_M.gguf"
-rm -rf "$OUT/classes" "$OUT/tool" "$OUT/dex" "$OUT/apk" "$OUT/res" "$OUT/icon" "$OUT/theme" \
+rm -rf "$OUT/classes" "$OUT/tool" "$OUT/dex" "$OUT/apk" "$OUT/res" "$OUT/icon" "$OUT/appicon" "$OUT/theme" \
   "$OUT/unsigned.apk" "$OUT/aligned.apk" "$OUT/AndroidManifest.xml" "$OUT/AndroidManifest.patched.xml" \
   "$OUT/libmozkey.so"
 mkdir -p "$OUT/classes" "$OUT/tool" "$OUT/dex"
@@ -26,7 +27,7 @@ javac -encoding UTF-8 -source 11 -target 11 -classpath "$SDK/platforms/android-3
 java -cp "$BT/lib/d8.jar" com.android.tools.r8.D8 --release --min-api 26 --output "$OUT/dex" "$OUT"/classes/dev/mozkey/bridge/*.class
 
 echo "== injector"
-javac -encoding UTF-8 -classpath "$PATCHER" -d "$OUT/tool" "$HERE/tool/InjectBridge.java" "$HERE/tool/AddSettingsActivity.java" "$HERE/tool/AddSettingsEntry.java" "$HERE/tool/AddTheme.java"
+javac -encoding UTF-8 -classpath "$PATCHER" -d "$OUT/tool" "$HERE/tool/InjectBridge.java" "$HERE/tool/AddSettingsActivity.java" "$HERE/tool/AddSettingsEntry.java" "$HERE/tool/AddTheme.java" "$HERE/tool/RebrandApp.java"
 
 echo "== patch dex"
 mkdir -p "$OUT/apk"
@@ -82,6 +83,25 @@ python -I "$HERE/theme/make_theme.py" "$PB/output/PixelBoard.apk" "$OUT/theme"
 java -cp "$PATCHER;$OUT/tool" AddTheme "$OUT/res/resources.arsc.new" "$OUT/res/resources.arsc.theme"   "assets:theme_package_metadata_color_science.binarypb" "Science" 0x7f03004a 0x7f03000a
 mv -f "$OUT/res/resources.arsc.theme" "$OUT/res/resources.arsc.new"
 
+echo "== Panta branding & icon"
+mkdir -p "$OUT/appicon/res/drawable"
+python "$HERE/icon/make_app_icon.py" "$APP_ICON_SVG" "$OUT/appicon"
+cp "$OUT/appicon/drawable/panta_ic_monochrome.xml" "$OUT/appicon/res/drawable/panta_ic_monochrome.xml"
+cp "$OUT/appicon/drawable/panta_ic_adaptive.xml" "$OUT/appicon/res/drawable/panta_ic_adaptive.xml"
+"$BT/aapt2.exe" compile -o "$OUT/appicon/res.zip" --dir "$OUT/appicon/res"
+"$BT/aapt2.exe" link --min-sdk-version 26 -o "$OUT/appicon/mono.apk" -I "$SDK/platforms/android-36/android.jar" --manifest "$HERE/icon/AndroidManifest.xml" "$OUT/appicon/res.zip"
+python -I - "$OUT/appicon/mono.apk" "$OUT/appicon/res_cWf.xml" "$OUT/appicon/res_adaptive.xml" <<'PY3'
+import sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+open(sys.argv[2], 'wb').write(z.read('res/drawable/panta_ic_monochrome.xml'))
+open(sys.argv[3], 'wb').write(z.read('res/drawable/panta_ic_adaptive.xml'))
+PY3
+java -cp "$PATCHER;$OUT/tool" RebrandApp \
+  "$OUT/AndroidManifest.patched.xml" "$OUT/AndroidManifest.rebrand.xml" \
+  "$OUT/res/resources.arsc.new" "$OUT/res/resources.arsc.rebrand"
+mv -f "$OUT/AndroidManifest.rebrand.xml" "$OUT/AndroidManifest.patched.xml"
+mv -f "$OUT/res/resources.arsc.rebrand" "$OUT/res/resources.arsc.new"
+
 echo "== strip libmozkey.so"
 STRIP="$(ls "$SDK"/ndk/*/toolchains/llvm/prebuilt/*/bin/llvm-strip* 2>/dev/null | head -n 1 || true)"
 cp "$HERE/libmozkey.so" "$OUT/libmozkey.so"
@@ -91,9 +111,9 @@ fi
 
 echo "== assemble"
 python - "$PB/output/PixelBoard.apk" "$OUT/unsigned.apk" "$OUT/apk" "$TARGETS" \
-  "$OUT/dex/classes.dex" "$OUT/libmozkey.so" "$HERE/mozc.data" "$PB/input/gboard.apk" "$PB/tools" "$BT/aapt2.exe"   "$OUT/AndroidManifest.patched.xml" "$ZENZ_LIB" "$ZENZ_MODEL" "$OUT/res" "$OUT/theme" <<'PY'
+  "$OUT/dex/classes.dex" "$OUT/libmozkey.so" "$HERE/mozc.data" "$PB/input/gboard.apk" "$PB/tools" "$BT/aapt2.exe"   "$OUT/AndroidManifest.patched.xml" "$ZENZ_LIB" "$ZENZ_MODEL" "$OUT/res" "$OUT/theme" "$OUT/appicon" <<'PY'
 import sys, zipfile, re, os
-src, dst, patched_dir, targets, bridge, lib, data, stock, tools, aapt2, manifest, zlib, zmodel, resdir, themedir = sys.argv[1:]
+src, dst, patched_dir, targets, bridge, lib, data, stock, tools, aapt2, manifest, zlib, zmodel, resdir, themedir, appicon_dir = sys.argv[1:]
 # Same restoration as PixelBoard's build.sh: undo binary XML damage done by the resource encoder.
 sys.path.insert(0, tools)
 import sanitize_apk_resources as sz
@@ -111,6 +131,21 @@ with zipfile.ZipFile(stock) as zs, zipfile.ZipFile(src) as zo:
         if d != sd:
             restore[n] = sd
 print('restored stock xml:', len(restore))
+icon_overrides = {
+    'res/cuu.webp': os.path.join(appicon_dir, 'mipmaps', 'bg_108.webp'),
+    'res/Tcw.webp': os.path.join(appicon_dir, 'mipmaps', 'bg_162.webp'),
+    'res/3b_.webp': os.path.join(appicon_dir, 'mipmaps', 'bg_216.webp'),
+    'res/JN5.webp': os.path.join(appicon_dir, 'mipmaps', 'bg_324.webp'),
+    'res/uRn.webp': os.path.join(appicon_dir, 'mipmaps', 'bg_432.webp'),
+    'res/eRH.webp': os.path.join(appicon_dir, 'mipmaps', 'fg_108.webp'),
+    'res/FKo.webp': os.path.join(appicon_dir, 'mipmaps', 'fg_162.webp'),
+    'res/EJy.webp': os.path.join(appicon_dir, 'mipmaps', 'fg_216.webp'),
+    'res/ZCC.webp': os.path.join(appicon_dir, 'mipmaps', 'fg_324.webp'),
+    'res/aQv.webp': os.path.join(appicon_dir, 'mipmaps', 'fg_432.webp'),
+    'res/cWf.xml': os.path.join(appicon_dir, 'res_cWf.xml'),
+    'res/Ki_.xml': os.path.join(appicon_dir, 'res_adaptive.xml'),
+    'res/31D.xml': os.path.join(appicon_dir, 'res_adaptive.xml'),
+}
 zin = zipfile.ZipFile(src)
 names = zin.namelist()
 dexes = [n for n in names if re.fullmatch(r'classes\d*\.dex', n)]
@@ -132,6 +167,8 @@ with zipfile.ZipFile(dst, 'w', compresslevel=6) as zout:
             replaced = os.path.join(resdir, 'resources.arsc.new')
         if os.path.exists(replaced):
             buf = open(replaced, 'rb').read()
+        if info.filename in icon_overrides:
+            buf = open(icon_overrides[info.filename], 'rb').read()
         zout.writestr(info, buf, compress_type=info.compress_type)
     zout.write(bridge, nxt, compress_type=zipfile.ZIP_DEFLATED)
     zout.write(lib, 'assets/mozkey/libmozkey.so', compress_type=zipfile.ZIP_DEFLATED)
