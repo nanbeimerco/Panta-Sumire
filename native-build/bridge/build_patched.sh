@@ -11,14 +11,19 @@ SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/AppData/Local/Android/Sdk}}"
 BT="$SDK/build-tools/36.1.0"
 PATCHER="$PB/tools/patcher.jar"
 OUT="$HERE/out"
+VERSION="${1:-}"
+APK_NAME="PixelBoard-Mozkey${VERSION:+-$VERSION}.apk"
 ZENZ_LIB="$HERE/../zenz/libzenz.so"
 ZENZ_MODEL="$ROOT/mozkey-main/mozkey-main/src/win32/installer/zenz_runtime/models/zenz-v3.2-small-Q5_K_M.gguf"
-rm -rf "$OUT"; mkdir -p "$OUT/classes" "$OUT/tool" "$OUT/dex"
+rm -rf "$OUT/classes" "$OUT/tool" "$OUT/dex" "$OUT/apk" "$OUT/res" "$OUT/icon" "$OUT/theme" \
+  "$OUT/unsigned.apk" "$OUT/aligned.apk" "$OUT/AndroidManifest.xml" "$OUT/AndroidManifest.patched.xml" \
+  "$OUT/libmozkey.so"
+mkdir -p "$OUT/classes" "$OUT/tool" "$OUT/dex"
 
-echo "== bridge dex"
+echo "== bridge dex (release)"
 javac -encoding UTF-8 -source 11 -target 11 -classpath "$SDK/platforms/android-36/android.jar" -d "$OUT/classes" \
   "$HERE"/java/dev/mozkey/bridge/*.java 2>&1 | grep -v "warning" || true
-java -cp "$BT/lib/d8.jar" com.android.tools.r8.D8 --min-api 26 --output "$OUT/dex" "$OUT"/classes/dev/mozkey/bridge/*.class
+java -cp "$BT/lib/d8.jar" com.android.tools.r8.D8 --release --min-api 26 --output "$OUT/dex" "$OUT"/classes/dev/mozkey/bridge/*.class
 
 echo "== injector"
 javac -encoding UTF-8 -classpath "$PATCHER" -d "$OUT/tool" "$HERE/tool/InjectBridge.java" "$HERE/tool/AddSettingsActivity.java" "$HERE/tool/AddSettingsEntry.java" "$HERE/tool/AddTheme.java"
@@ -77,9 +82,16 @@ python -I "$HERE/theme/make_theme.py" "$PB/output/PixelBoard.apk" "$OUT/theme"
 java -cp "$PATCHER;$OUT/tool" AddTheme "$OUT/res/resources.arsc.new" "$OUT/res/resources.arsc.theme"   "assets:theme_package_metadata_color_science.binarypb" "Science" 0x7f03004a 0x7f03000a
 mv -f "$OUT/res/resources.arsc.theme" "$OUT/res/resources.arsc.new"
 
+echo "== strip libmozkey.so"
+STRIP="$(ls "$SDK"/ndk/*/toolchains/llvm/prebuilt/*/bin/llvm-strip* 2>/dev/null | head -n 1 || true)"
+cp "$HERE/libmozkey.so" "$OUT/libmozkey.so"
+if [ -n "$STRIP" ]; then
+  "$STRIP" --strip-unneeded "$OUT/libmozkey.so"
+fi
+
 echo "== assemble"
 python - "$PB/output/PixelBoard.apk" "$OUT/unsigned.apk" "$OUT/apk" "$TARGETS" \
-  "$OUT/dex/classes.dex" "$HERE/libmozkey.so" "$HERE/mozc.data" "$PB/input/gboard.apk" "$PB/tools" "$BT/aapt2.exe"   "$OUT/AndroidManifest.patched.xml" "$ZENZ_LIB" "$ZENZ_MODEL" "$OUT/res" "$OUT/theme" <<'PY'
+  "$OUT/dex/classes.dex" "$OUT/libmozkey.so" "$HERE/mozc.data" "$PB/input/gboard.apk" "$PB/tools" "$BT/aapt2.exe"   "$OUT/AndroidManifest.patched.xml" "$ZENZ_LIB" "$ZENZ_MODEL" "$OUT/res" "$OUT/theme" <<'PY'
 import sys, zipfile, re, os
 src, dst, patched_dir, targets, bridge, lib, data, stock, tools, aapt2, manifest, zlib, zmodel, resdir, themedir = sys.argv[1:]
 # Same restoration as PixelBoard's build.sh: undo binary XML damage done by the resource encoder.
@@ -103,9 +115,11 @@ zin = zipfile.ZipFile(src)
 names = zin.namelist()
 dexes = [n for n in names if re.fullmatch(r'classes\d*\.dex', n)]
 nxt = f"classes{len(dexes) + 1}.dex"
-with zipfile.ZipFile(dst, 'w') as zout:
+with zipfile.ZipFile(dst, 'w', compresslevel=6) as zout:
     for info in zin.infolist():
         if info.filename.startswith('META-INF/') and info.filename.split('/')[-1].upper().endswith(('.SF', '.RSA', '.EC', '.MF')):
+            continue
+        if info.filename.startswith('assets/dexopt/'):
             continue
         if info.filename in targets.split(','):
             buf = open(f"{patched_dir}/{info.filename}.patched", 'rb').read()
@@ -120,17 +134,17 @@ with zipfile.ZipFile(dst, 'w') as zout:
             buf = open(replaced, 'rb').read()
         zout.writestr(info, buf, compress_type=info.compress_type)
     zout.write(bridge, nxt, compress_type=zipfile.ZIP_DEFLATED)
-    zout.write(lib, 'assets/mozkey/libmozkey.so', compress_type=zipfile.ZIP_STORED)
-    zout.write(data, 'assets/mozkey/mozc.data', compress_type=zipfile.ZIP_STORED)
+    zout.write(lib, 'assets/mozkey/libmozkey.so', compress_type=zipfile.ZIP_DEFLATED)
+    zout.write(data, 'assets/mozkey/mozc.data', compress_type=zipfile.ZIP_DEFLATED)
     zout.write(os.path.join(resdir, 'mozkey_settings_icon.xml'), 'res/mozkey_settings_icon.xml',
                compress_type=zipfile.ZIP_DEFLATED)
-    zout.write(zlib, 'assets/mozkey/libzenz.so', compress_type=zipfile.ZIP_STORED)
-    zout.write(zmodel, 'assets/mozkey/zenz.gguf', compress_type=zipfile.ZIP_STORED)
+    zout.write(zlib, 'assets/mozkey/libzenz.so', compress_type=zipfile.ZIP_DEFLATED)
+    zout.write(zmodel, 'assets/mozkey/zenz.gguf', compress_type=zipfile.ZIP_DEFLATED)
     for n in sorted(os.listdir(themedir)):
         zout.write(os.path.join(themedir, n), 'assets/theme/' + n, compress_type=zipfile.ZIP_DEFLATED)
 print('added', nxt)
 PY
 "$BT/zipalign.exe" -f -P 16 4 "$OUT/unsigned.apk" "$OUT/aligned.apk"
 java -jar "$BT/lib/apksigner.jar" sign --ks "$PB/tools/patcher-data/pixelboard.keystore" --ks-key-alias pixelboard \
-  --ks-pass pass:pixelboard --key-pass pass:pixelboard --out "$OUT/PixelBoard-Mozkey.apk" "$OUT/aligned.apk"
-ls -la "$OUT/PixelBoard-Mozkey.apk"
+  --ks-pass pass:pixelboard --key-pass pass:pixelboard --out "$OUT/$APK_NAME" "$OUT/aligned.apk"
+ls -la "$OUT/$APK_NAME"

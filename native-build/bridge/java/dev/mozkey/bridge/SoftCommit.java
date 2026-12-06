@@ -64,8 +64,10 @@ public final class SoftCommit extends InputConnectionWrapper {
         return target.hashCode();
     }
 
+    private static final boolean DEBUG = false;
+
     private static void d(String msg) {
-        Log.d(TAG, msg);
+        if (DEBUG) Log.d(TAG, msg);
     }
 
     /** Called from the patched LatinIME.getCurrentInputConnection(). */
@@ -139,7 +141,7 @@ public final class SoftCommit extends InputConnectionWrapper {
         }
         // Anywhere else: the sentence is closed and stays as written.
         if (start >= 0) {
-            Log.i(TAG, "soft commit closed by selection " + ss + "-" + se);
+            d("soft commit closed by selection " + ss + "-" + se);
             SegmentStrip.onSentenceClosed();
         }
         start = -1;

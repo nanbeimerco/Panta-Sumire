@@ -37,6 +37,60 @@ bool Decode(const llama_token* tokens, int n) {
   return llama_decode(g_ctx, batch) == 0;
 }
 
+// Finds the earliest stop marker in the accumulated UTF-8 text:
+// newline, CR, U+EE00..U+EE0F (EE B8 80..8F, which Zenz's tokenizer emits as
+// three 1-byte tokens), or special text markers.
+size_t FindStopMarker(const std::string& text) {
+  size_t stop = std::string::npos;
+  for (size_t i = 0; i < text.size(); ++i) {
+    const unsigned char c = static_cast<unsigned char>(text[i]);
+    if (c == '\n' || c == '\r') {
+      stop = i;
+      break;
+    }
+    if (i + 2 < text.size() && c == 0xEE &&
+        static_cast<unsigned char>(text[i + 1]) == 0xB8 &&
+        (static_cast<unsigned char>(text[i + 2]) & 0xF0) == 0x80) {
+      stop = i;
+      break;
+    }
+  }
+  static constexpr const char* kSpecialMarkers[] = {
+      "<s>", "</s>", "<unk>", "<|endoftext|>"};
+  for (const char* marker : kSpecialMarkers) {
+    const size_t pos = text.find(marker);
+    if (pos != std::string::npos && (stop == std::string::npos || pos < stop)) {
+      stop = pos;
+    }
+  }
+  return stop;
+}
+
+// Strips any incomplete trailing UTF-8 byte sequence (e.g., if generation hit
+// max_tokens or EOG mid-sequence).
+void TrimTrailingIncompleteUtf8(std::string* text) {
+  while (!text->empty()) {
+    size_t i = text->size();
+    while (i > 0 && (static_cast<unsigned char>((*text)[i - 1]) & 0xC0) == 0x80) --i;
+    if (i == 0) {
+      text->clear();
+      return;
+    }
+    const unsigned char lead = static_cast<unsigned char>((*text)[i - 1]);
+    size_t need = 1;
+    if (lead < 0x80) need = 1;
+    else if ((lead & 0xE0) == 0xC0) need = 2;
+    else if ((lead & 0xF0) == 0xE0) need = 3;
+    else if ((lead & 0xF8) == 0xF0) need = 4;
+    else { text->resize(i - 1); continue; }
+    if (text->size() - (i - 1) < need) {
+      text->resize(i - 1);
+      continue;
+    }
+    break;
+  }
+}
+
 }  // namespace
 
 extern "C" {
@@ -118,20 +172,13 @@ __attribute__((visibility("default"))) int zenz_generate(const char* prompt, int
     char piece[64];
     const int m = llama_token_to_piece(g_vocab, best, piece, sizeof(piece), 0, false);
     if (m < 0) break;
-    const std::string p(piece, m);
-    // Stop markers: newline, CR, U+EE00..U+EE0F (EE B8 80..8F).
-    size_t stop = std::string::npos;
-    for (size_t i = 0; i < p.size(); ++i) {
-      if (p[i] == '\n' || p[i] == '\r') { stop = i; break; }
-      if (i + 2 < p.size() && static_cast<unsigned char>(p[i]) == 0xEE &&
-          static_cast<unsigned char>(p[i + 1]) == 0xB8 &&
-          (static_cast<unsigned char>(p[i + 2]) & 0xF0) == 0x80) { stop = i; break; }
-    }
+    text.append(piece, m);
+    // Check accumulated text so multi-token UTF-8 markers (U+EE00..U+EE0F) are caught.
+    const size_t stop = FindStopMarker(text);
     if (stop != std::string::npos) {
-      text += p.substr(0, stop);
+      text.resize(stop);
       break;
     }
-    text += p;
     if (!Decode(&best, 1)) {
       g_cached.clear();
       llama_memory_seq_rm(llama_get_memory(g_ctx), -1, 0, -1);
@@ -139,7 +186,11 @@ __attribute__((visibility("default"))) int zenz_generate(const char* prompt, int
     }
     g_cached.push_back(best);
   }
-  if (static_cast<int>(text.size()) >= out_cap) text.resize(out_cap - 1);
+  TrimTrailingIncompleteUtf8(&text);
+  if (static_cast<int>(text.size()) >= out_cap) {
+    text.resize(out_cap - 1);
+    TrimTrailingIncompleteUtf8(&text);
+  }
   memcpy(out, text.data(), text.size());
   out[text.size()] = '\0';
   return static_cast<int>(text.size());

@@ -11,7 +11,7 @@ BUILD="$HERE/build"
   -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
   -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-26 -DANDROID_STL=c++_static \
   -DCMAKE_BUILD_TYPE=Release \
-  -DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod+i8mm+fp16
+  -DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16
 "$CMAKE/cmake.exe" --build "$BUILD" --target zenz -j 8
 cp "$BUILD/libzenz.so" "$HERE/libzenz.so"
 ls -la "$HERE/libzenz.so"

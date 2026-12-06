@@ -66,7 +66,7 @@ diff --git a/src/android/jni/mozcjni.cc b/src/android/jni/mozcjni.cc
  
  namespace mozc {
  namespace jni {
-@@ -58,15 +76,1495 @@
+@@ -58,15 +76,1506 @@
  // The global instance of Mozc system to be initialized in onPostLoad().
  std::unique_ptr<SessionHandler> g_session_handler;
  
@@ -1135,8 +1135,9 @@ diff --git a/src/android/jni/mozcjni.cc b/src/android/jni/mozcjni.cc
 +}
 +
 +// The device may drop this app's logcat lines, so traces also go to a file in
-+// the app's external files dir (adb pull /sdcard/Android/data/<pkg>/files/trace.log).
++// the app's external files dir when MOZKEY_ENABLE_TRACE is defined.
 +void TraceLine(const std::string& s) {
++#ifdef MOZKEY_ENABLE_TRACE
 +  __android_log_print(ANDROID_LOG_INFO, "MozkeyBridge", "%s", s.c_str());
 +  static const char kPath[] =
 +      "/sdcard/Android/data/dev.mozkey.pixelboard/files/trace.log";
@@ -1151,10 +1152,17 @@ diff --git a/src/android/jni/mozcjni.cc b/src/android/jni/mozcjni.cc
 +  fputs(s.c_str(), f);
 +  fputc('\n', f);
 +  fclose(f);
++#else
++  (void)s;
++#endif
 +}
 +
 +// Bridge-mode trace of what Gboard asks and what the engine answers.
 +void TraceCommand(const mozc::commands::Command& c) {
++#ifndef MOZKEY_ENABLE_TRACE
++  (void)c;
++  return;
++#else
 +  const auto& in = c.input();
 +  const auto& out = c.output();
 +  std::string s = absl::StrCat("in type=", in.type());
@@ -1205,6 +1213,7 @@ diff --git a/src/android/jni/mozcjni.cc b/src/android/jni/mozcjni.cc
 +                    "@", out.callback().delay_millisec());
 +  }
 +  TraceLine(s);
++#endif
 +}
 +
  // Concrete implementation for MozcJni.evalCommand
@@ -1285,6 +1294,8 @@ diff --git a/src/android/jni/mozcjni.cc b/src/android/jni/mozcjni.cc
 +        in.command().type() == SessionCommand::SUBMIT_CANDIDATE;
 +    const bool select_cand = in.type() == Input::SEND_COMMAND &&
 +        in.command().type() == SessionCommand::SELECT_CANDIDATE;
++    const bool stop_toggle = in.type() == Input::SEND_COMMAND &&
++        in.command().type() == SessionCommand::STOP_KEY_TOGGLING;
 +    const bool arrow = in.type() == Input::SEND_KEY && in.has_key() &&
 +        in.key().has_special_key() && in.key().modifier_keys_size() == 0 &&
 +        (in.key().special_key() == KeyEvent::LEFT ||
@@ -1453,7 +1464,7 @@ diff --git a/src/android/jni/mozcjni.cc b/src/android/jni/mozcjni.cc
 +      g_pending_hiragana = false;
 +      g_pending_submit = false;
 +      g_pending_resize_index = -1;
-+    } else if (!select_cand &&
++    } else if (!select_cand && !stop_toggle &&
 +               (in.type() == Input::SEND_KEY || in.type() == Input::SEND_COMMAND)) {
 +      g_segment_mode = false;
 +      g_pending_focus = -1;
@@ -1563,7 +1574,7 @@ diff --git a/src/android/jni/mozcjni.cc b/src/android/jni/mozcjni.cc
    } else {
      LOG(DFATAL) << "Mozc session handler is not yet initialized";
    }
-@@ -175,6 +1673,45 @@
+@@ -175,6 +1684,45 @@
    return env->NewStringUTF(version.c_str());
  }
  
@@ -1609,7 +1620,7 @@ diff --git a/src/android/jni/mozcjni.cc b/src/android/jni/mozcjni.cc
  }  // namespace
  }  // namespace jni
  }  // namespace mozc
-@@ -204,6 +1741,163 @@
+@@ -204,6 +1752,163 @@
    return true;
  }
  
@@ -1905,7 +1916,17 @@ diff --git a/src/session/session.cc b/src/session/session.cc
    if (config.shift_key_mode_switch() !=
        config::Config::ASCII_INPUT_MODE) {
      return false;
-@@ -4687,13 +4696,14 @@
+@@ -3783,6 +3792,9 @@
+     context_->mutable_converter()->Reset();
+     Output(command);
+   }
++  if (live_conversion_active_ && context_->state() == ImeContext::CONVERSION) {
++    return IgnoreStaleDelayedLiveConversion(command);
++  }
+   if (context_->state() & (ImeContext::COMPOSITION | ImeContext::CONVERSION)) {
+     Output(command);
+   }
+@@ -4687,13 +4699,14 @@
    }
  
    const size_t length = context_->composer().GetLength();
@@ -1921,7 +1942,7 @@ diff --git a/src/session/session.cc b/src/session/session.cc
      return false;
    }
  
-@@ -5486,7 +5496,8 @@
+@@ -5486,7 +5499,8 @@
        ShouldSkipLiveConversionForCompositionKey(
            key,
            GetLiveConversionMinKeyLength(context_->GetConfig()));
@@ -1931,7 +1952,7 @@ diff --git a/src/session/session.cc b/src/session/session.cc
  
    if (should_skip_live_conversion || !cursor_at_end) {
  
-@@ -5630,7 +5641,8 @@
+@@ -5630,7 +5644,8 @@
        ShouldSkipLiveConversionForCompositionKey(
            current_key,
            GetLiveConversionMinKeyLength(context_->GetConfig()));
@@ -1941,7 +1962,20 @@ diff --git a/src/session/session.cc b/src/session/session.cc
  
    if (should_skip_live_conversion || !cursor_at_end) {
  
-@@ -11006,6 +11018,21 @@
+@@ -10763,6 +10778,12 @@
+ }
+ 
+ bool Session::StopKeyToggling(commands::Command* command) {
++  if (live_conversion_active_ && context_->state() == ImeContext::CONVERSION) {
++    context_->mutable_composer()->InsertCommandCharacter(
++        composer::Composer::STOP_KEY_TOGGLING);
++    ClearUndoContext();
++    return IgnoreStaleDelayedLiveConversion(command);
++  }
+   if (!(context_->state() & ImeContext::COMPOSITION)) {
+     return DoNothing(command);
+   }
+@@ -11006,6 +11027,21 @@
  }
  
  bool Session::MoveCursorTo(commands::Command* command) {
@@ -1966,13 +2000,14 @@ diff --git a/src/session/session.cc b/src/session/session.cc
 diff --git a/src/session/zenz_client_factory.cc b/src/session/zenz_client_factory.cc
 --- a/src/session/zenz_client_factory.cc
 +++ b/src/session/zenz_client_factory.cc
-@@ -30,6 +30,16 @@
+@@ -30,6 +30,17 @@
  #include "base/system_util.h"
  #include "session/zenz_linux_scorer_launch_manager.h"
  #endif  // __linux__ && !__ANDROID__
 +
 +#if defined(__ANDROID__)
 +#include <dlfcn.h>
++#include <sys/auxv.h>
 +
 +#include <algorithm>
 +#include <atomic>
@@ -1983,7 +2018,7 @@ diff --git a/src/session/zenz_client_factory.cc b/src/session/zenz_client_factor
  
  #include "session/zenz_live_corrector.h"
  #include "session/zenz_named_pipe_client.h"
-@@ -132,7 +142,116 @@
+@@ -132,7 +143,148 @@
  
  #endif  // __linux__ && !__ANDROID__
  
@@ -2010,6 +2045,20 @@ diff --git a/src/session/zenz_client_factory.cc b/src/session/zenz_client_factor
 +  return runtime;
 +}
 +
++// libzenz.so is built for ARMv8.2-A (+dotprod +fp16). Check HWCAP before
++// loading it so pre-ARMv8.2 devices disable Zenz gracefully instead of SIGILL.
++bool HasRequiredArmFeatures() {
++#if defined(__aarch64__)
++  const unsigned long hwcap = getauxval(AT_HWCAP);
++  constexpr unsigned long kFphp = 1UL << 9;
++  constexpr unsigned long kAsimdhp = 1UL << 10;
++  constexpr unsigned long kAsimddp = 1UL << 20;
++  return (hwcap & (kFphp | kAsimdhp | kAsimddp)) == (kFphp | kAsimdhp | kAsimddp);
++#else
++  return true;
++#endif
++}
++
 +// Loads libzenz.so and the model once (on the corrector's worker thread).
 +ZenzGenerateFn LoadAndroidRuntime() {
 +  std::lock_guard<std::mutex> lock(g_android_mutex);
@@ -2017,6 +2066,7 @@ diff --git a/src/session/zenz_client_factory.cc b/src/session/zenz_client_factor
 +  if (r.tried) return r.ok ? r.generate : nullptr;
 +  if (g_android_lib_path.empty() || g_android_model_path.empty()) return nullptr;
 +  r.tried = true;
++  if (!HasRequiredArmFeatures()) return nullptr;
 +  void* handle = dlopen(g_android_lib_path.c_str(), RTLD_NOW | RTLD_LOCAL);
 +  if (handle == nullptr) return nullptr;
 +  auto open = reinterpret_cast<ZenzOpenFn>(dlsym(handle, "zenz_open"));
@@ -2075,6 +2125,23 @@ diff --git a/src/session/zenz_client_factory.cc b/src/session/zenz_client_factor
 +      return response;
 +    }
 +    std::string value(out.data(), n);
++    // Strip any stop markers (U+EE00..U+EE0F, CR/LF, special tokens) as on desktop.
++    size_t stop = value.size();
++    for (size_t i = 0; i < value.size(); ++i) {
++      const unsigned char c = static_cast<unsigned char>(value[i]);
++      if (c == '\r' || c == '\n' ||
++          (i + 2 < value.size() && c == 0xEE &&
++           static_cast<unsigned char>(value[i + 1]) == 0xB8 &&
++           (static_cast<unsigned char>(value[i + 2]) & 0xF0) == 0x80)) {
++        stop = i;
++        break;
++      }
++    }
++    for (const char* marker : {"<s>", "</s>", "<unk>", "<|endoftext|>"}) {
++      const size_t pos = value.find(marker);
++      if (pos != std::string::npos && pos < stop) stop = pos;
++    }
++    value.resize(stop);
 +    const size_t b = value.find_first_not_of(" \t");
 +    const size_t e = value.find_last_not_of(" \t");
 +    value = b == std::string::npos ? "" : value.substr(b, e - b + 1);
@@ -2100,7 +2167,7 @@ diff --git a/src/session/zenz_client_factory.cc b/src/session/zenz_client_factor
  
  #if defined(__linux__) && !defined(__ANDROID__)
  namespace internal {
-@@ -169,6 +288,8 @@
+@@ -169,6 +321,8 @@
            kLinuxScorerLauncher,
        }));
    return MakeLinuxZenzClient(socket_path, manager);

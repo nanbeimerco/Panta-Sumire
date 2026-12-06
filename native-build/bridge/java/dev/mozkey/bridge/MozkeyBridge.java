@@ -36,7 +36,7 @@ public final class MozkeyBridge {
             File data = extract(context, "mozkey/mozc.data", new File(dir, "mozc.data"));
             File profile = new File(context.getFilesDir(), "mozkey_profile");
             if (!profile.isDirectory()) profile.mkdirs();
-            traceDir = context.getExternalFilesDir(null);  // trace.log goes there (readable over adb)
+            if (TRACE) traceDir = context.getExternalFilesDir(null);  // trace.log goes there (readable over adb)
             System.load(lib.getAbsolutePath());
             Class<?> target = Class.forName(MOZC_JNI, false, MozkeyBridge.class.getClassLoader());
             bound = nativeBind(target, data.getAbsolutePath(), profile.getAbsolutePath());
@@ -156,10 +156,12 @@ public final class MozkeyBridge {
 
     private static native void nativeRequestFocus(int index);
 
+    private static final boolean TRACE = false;
     private static File traceDir;
 
     /** A line in trace.log, beside the native bridge's (logcat drops lines on some devices). */
     static void trace(String line) {
+        if (!TRACE) return;
         Log.i("MozkeyBridge", line);
         if (traceDir == null) return;
         try (FileOutputStream out = new FileOutputStream(new File(traceDir, "trace.log"), true)) {

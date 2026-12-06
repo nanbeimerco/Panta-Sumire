@@ -5,7 +5,7 @@
 **PixelBoard（Gboard Mod）の日本語変換エンジンを、ローカル AI 補正（Zenz）付き Mozkey に差し替えた Android キーボード**
 
 ![Platform](https://img.shields.io/badge/Platform-Android%20(arm64--v8a)-3DDC84?style=flat-square&logo=android&logoColor=white)
-![Min SDK](https://img.shields.io/badge/Min%20SDK-26%20(Android%208.0%2B)-blue?style=flat-square)
+![Min SDK](https://img.shields.io/badge/Min%20SDK-29%20(Android%2010%2B)-blue?style=flat-square)
 ![Root](https://img.shields.io/badge/Root-Not%20Required-success?style=flat-square)
 ![License](https://img.shields.io/badge/License-GPL--3.0-lightgrey?style=flat-square)
 
@@ -64,7 +64,7 @@ Gboard / PixelBoard の打ちやすさ・Voice Typing・AI Writing Tools・Mater
 4. （任意）キーボードの設定メニュー内の **「Mozkey 設定」** から、ライブ変換や **Zenz（AI による変換補正）** を好みに合わせて有効化・調整してください。
 
 > [!IMPORTANT]
-> 本 APK にはネイティブライブラリおよび Zenz 量子化モデル（`.gguf`）が含まれるため、APK サイズが約 190 MB 前後になります。対応アーキテクチャは `arm64-v8a` のみです。
+> 本 APK にはネイティブライブラリおよび Zenz 量子化モデル（`.gguf`）が含まれるため、APK サイズは約 163 MB 前後になります。対応アーキテクチャは `arm64-v8a` のみです（Zenz 補正は ARMv8.2-A `dotprod` + `fp16` 対応端末で動作し、非対応端末では自動で無効化されます）。
 
 ---
 
@@ -157,9 +157,11 @@ PixelBoard.apk (Gboard + PixelBoard patches)
 
 5. **Mozkey ブリッジ注入・再パッケージング**
    ```bash
-   bash native-build/bridge/build_patched.sh
+   # 例: PixelBoard-Mozkey-v1.0.3.apk を生成（既存 APK は上書きされません）
+   bash native-build/bridge/build_patched.sh v1.0.3
    ```
-   成功すると `native-build/bridge/out/PixelBoard-Mozkey.apk` が生成されます。
+   成功すると `native-build/bridge/out/PixelBoard-Mozkey-v1.0.3.apk` が生成されます。
+   （ベース動作確認バージョン: Gboard `18.6.9.1002251336-release-arm64-v8a` / PixelBoard `1.3.7`）
 
 > [!TIP]
 > `mozkey-main` の C++ ソース変更後、Docker コンテナ (`mozkey-build`) を使って増分ビルド〜APK 再生成まで一括で行う場合は `native-build/bridge/rebuild_install.sh` を利用できます。
