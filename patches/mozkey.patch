@@ -1,0 +1,2127 @@
+diff --git a/src/android/jni/BUILD.bazel b/src/android/jni/BUILD.bazel
+--- a/src/android/jni/BUILD.bazel
++++ b/src/android/jni/BUILD.bazel
+@@ -56,11 +56,17 @@
+         "//data_manager",
+         "//engine",
+         "//protocol:commands_cc_proto",
++        "//protocol:config_cc_proto",
++        "//protocol:engine_builder_cc_proto",
+         "//session:session_handler",
++        "//session:session",
++        "//session:zenz_segment_projection",
++        "@com_google_protobuf//:protobuf",
+         "@com_google_absl//absl/log",
+         "@com_google_absl//absl/log:check",
+         "@com_google_absl//absl/random",
+         "@com_google_absl//absl/status:statusor",
++        "@com_google_absl//absl/container:flat_hash_map",
+         "@com_google_absl//absl/strings",
+     ],
+     alwayslink = 1,
+diff --git a/src/android/jni/mozcjni.cc b/src/android/jni/mozcjni.cc
+--- a/src/android/jni/mozcjni.cc
++++ b/src/android/jni/mozcjni.cc
+@@ -31,17 +31,29 @@
+ 
+ #ifdef __ANDROID__
+ 
++#include <android/log.h>
+ #include <jni.h>
+ 
++#include <algorithm>
++#include <chrono>
++#include <cstdlib>
++#include <set>
++#include <atomic>
++#include <cstdio>
++#include <climits>
++#include <mutex>
++#include <vector>
+ #include <iterator>
+ #include <memory>
+ #include <string>
+ #include <utility>
+ 
++#include "absl/container/flat_hash_map.h"
+ #include "absl/log/check.h"
+ #include "absl/log/log.h"
+ #include "absl/random/random.h"
+ #include "absl/status/statusor.h"
++#include "absl/strings/match.h"
+ #include "absl/strings/str_cat.h"
+ #include "absl/strings/string_view.h"
+ #include "base/system_util.h"
+@@ -49,7 +61,13 @@
+ #include "data_manager/data_manager.h"
+ #include "engine/engine.h"
+ #include "protocol/commands.pb.h"
++#include "protocol/config.pb.h"
++#include "protocol/engine_builder.pb.h"
+ #include "session/session_handler.h"
++#include "session/zenz_client_factory.h"
++#include "session/zenz_segment_projection.h"
++#include "google/protobuf/descriptor.h"
++#include "google/protobuf/message.h"
+ 
+ namespace mozc {
+ namespace jni {
+@@ -58,15 +76,1495 @@
+ // The global instance of Mozc system to be initialized in onPostLoad().
+ std::unique_ptr<SessionHandler> g_session_handler;
+ 
++// True when running inside a patched Gboard (see nativeBind below).
++bool g_mozkey_bridge_mode = false;
++// Mozkey's own dictionary (mozc.data), set by nativeBind.
++std::string g_mozkey_data_path;
++
++// Gboard reads the engine's reload status from CREATE_SESSION to learn whether
++// its downloaded Japanese language pack is in use, and shows "日本語言語パックは
++// まだダウンロードされていません" when none is. Mozkey always runs on its own
++// dictionary: report that one as loaded.
++void ReportLanguagePackLoaded(mozc::commands::Output* output) {
++  if (g_mozkey_data_path.empty()) return;
++  auto* r = output->mutable_engine_reload_response();
++  r->set_status(mozc::EngineReloadResponse::RELOADED);
++  r->mutable_request()->set_file_path(g_mozkey_data_path);
++  r->mutable_request()->set_priority(0);
++}
++
++// Gboard sends its own config, which knows nothing about Mozkey. Keep live
++// conversion on, applied immediately (Gboard does not run Mozkey's delayed
++// callbacks), and without Zenz (no model on Android).
++// Mozkey settings from the app's settings screen: config field name -> value
++// (text). Dotted names reach into sub-messages ("information_list_config.use_local_usage_dictionary").
++std::mutex g_settings_mutex;
++std::vector<std::pair<std::string, std::string>> g_settings;
++
++// Sets one config field by name, through protobuf reflection.
++bool SetConfigField(google::protobuf::Message* msg, const std::string& name, const std::string& value) {
++  using google::protobuf::FieldDescriptor;
++  const size_t dot = name.find('.');
++  const auto* desc = msg->GetDescriptor();
++  const auto* refl = msg->GetReflection();
++  const FieldDescriptor* f = desc->FindFieldByName(dot == std::string::npos ? name : name.substr(0, dot));
++  if (f == nullptr || f->is_repeated()) return false;
++  if (dot != std::string::npos) {
++    if (f->cpp_type() != FieldDescriptor::CPPTYPE_MESSAGE) return false;
++    return SetConfigField(refl->MutableMessage(msg, f), name.substr(dot + 1), value);
++  }
++  switch (f->cpp_type()) {
++    case FieldDescriptor::CPPTYPE_BOOL:
++      refl->SetBool(msg, f, value == "true" || value == "1");
++      return true;
++    case FieldDescriptor::CPPTYPE_UINT32:
++      refl->SetUInt32(msg, f, static_cast<uint32_t>(strtoul(value.c_str(), nullptr, 10)));
++      return true;
++    case FieldDescriptor::CPPTYPE_INT32:
++      refl->SetInt32(msg, f, static_cast<int32_t>(strtol(value.c_str(), nullptr, 10)));
++      return true;
++    case FieldDescriptor::CPPTYPE_STRING:
++      refl->SetString(msg, f, value);
++      return true;
++    case FieldDescriptor::CPPTYPE_ENUM: {
++      const auto* v = f->enum_type()->FindValueByName(value);
++      if (v == nullptr) v = f->enum_type()->FindValueByNumber(static_cast<int>(strtol(value.c_str(), nullptr, 10)));
++      if (v == nullptr) return false;
++      refl->SetEnum(msg, f, v);
++      return true;
++    }
++    default:
++      return false;
++  }
++}
++
++void ForceMozkeyConfig(mozc::config::Config* config) {
++  config->set_use_live_conversion(true);
++  config->set_live_conversion_delay_msec(0);
++  config->set_use_zenz_live_correction(false);
++  // A phone's zenz answers in ~0.2 s: the desktop's 180 ms budget is too tight.
++  config->set_zenz_live_correction_timeout_msec(1500);
++  config->set_commit_live_conversion_before_shift_ascii(false);
++  config->set_allow_live_conversion_with_inner_cursor(true);
++  std::lock_guard<std::mutex> lock(g_settings_mutex);
++  for (const auto& [name, value] : g_settings) SetConfigField(config, name, value);
++  // Live conversion is what the strip is built on: always on.
++  config->set_use_live_conversion(true);
++}
++
++// Gboard lists output.all_candidate_words and sends its ids back. During live
++// conversion that field holds the hidden converter's candidates, while the
++// engine only accepts ids from the passive suggestion list in
++// candidate_window. Show Gboard the suggestion list so that ids match.
++void AlignCandidatesForGboard(mozc::commands::Output* out) {
++  if (!out->live_conversion() || !out->has_candidate_window()) return;
++  const auto& w = out->candidate_window();
++  if (w.category() != mozc::commands::SUGGESTION || w.has_focused_index() ||
++      w.candidate_size() == 0) {
++    return;
++  }
++  // Keep reading keys from the old list where the values agree.
++  absl::flat_hash_map<std::string, std::string> keys;
++  for (const auto& c : out->all_candidate_words().candidates()) {
++    keys.emplace(c.value(), c.key());
++  }
++  mozc::commands::CandidateList list;
++  list.set_category(mozc::commands::SUGGESTION);
++  list.set_focused_index(0);
++  for (const auto& c : w.candidate()) {
++    auto* word = list.add_candidates();
++    word->set_id(c.id());
++    word->set_index(list.candidates_size() - 1);
++    word->set_value(c.value());
++    if (auto it = keys.find(c.value()); it != keys.end()) word->set_key(it->second);
++    if (c.has_annotation()) *word->mutable_annotation() = c.annotation();
++  }
++  *out->mutable_all_candidate_words() = std::move(list);
++}
++
++// Soft commit: the sentence is already in the editor, so Enter must act at
++// once instead of first committing. Sessions that show a preedit get Enter as
++// SUBMIT (whole sentence), and the Java side then sends Enter to the editor.
++absl::flat_hash_map<uint64_t, bool> g_has_preedit;
++std::atomic<bool> g_enter_committed = false;
++
++bool IsPlainVirtualEnter(const mozc::commands::Input& in) {
++  return in.type() == mozc::commands::Input::SEND_KEY && in.has_key() &&
++         in.key().has_special_key() &&
++         in.key().special_key() == mozc::commands::KeyEvent::VIRTUAL_ENTER &&
++         in.key().modifier_keys_size() == 0 && !in.key().has_modifiers();
++}
++
++// ---------------------------------------------------------------- segments
++// Mozkey's segment strip in Gboard: the Java side shows the sentence split
++// into segments, marks the ones Mozc is unsure about and lets the user pick
++// candidates per segment. The engine is not thread safe, so every access
++// (Gboard's and ours) holds g_engine_mutex.
++
++using mozc::commands::Command;
++using mozc::commands::Input;
++using mozc::commands::KeyEvent;
++using mozc::commands::Output;
++using mozc::commands::SessionCommand;
++
++std::mutex g_engine_mutex;
++uint64_t g_gboard_session = 0;
++Output g_last_output;           // Gboard session's last output, as the engine made it
++mozc::commands::Request g_last_request;
++bool g_has_request = false;
++uint64_t g_probe_session = 0;
++
++constexpr int kLowConfidenceGap = 900;
++
++void TraceLine(const std::string& s);
++
++Output Eval(uint64_t id, Input in) {
++  Command c;
++  *c.mutable_input() = std::move(in);
++  c.mutable_input()->set_id(id);
++  g_session_handler->EvalCommand(&c);
++  return c.output();
++}
++
++Output SendSpecial(uint64_t id, KeyEvent::SpecialKey key) {
++  Input in;
++  in.set_type(Input::SEND_KEY);
++  in.mutable_key()->set_special_key(key);
++  return Eval(id, std::move(in));
++}
++
++Output SendCommand(uint64_t id, SessionCommand::CommandType type, int cand = -1) {
++  Input in;
++  in.set_type(Input::SEND_COMMAND);
++  in.mutable_command()->set_type(type);
++  if (cand >= 0 || type == SessionCommand::SELECT_CANDIDATE) in.mutable_command()->set_id(cand);
++  return Eval(id, std::move(in));
++}
++
++Output SendCodepoint(uint64_t id, char32_t cp) {
++  Input in;
++  in.set_type(Input::SEND_KEY);
++  in.mutable_key()->set_key_code(cp);
++  return Eval(id, std::move(in));
++}
++
++std::vector<char32_t> Codepoints(absl::string_view s) {
++  std::vector<char32_t> out;
++  for (size_t i = 0; i < s.size();) {
++    unsigned char c = s[i];
++    char32_t cp;
++    int n;
++    if (c < 0x80) { cp = c; n = 1; }
++    else if ((c >> 5) == 6) { cp = c & 0x1f; n = 2; }
++    else if ((c >> 4) == 14) { cp = c & 0x0f; n = 3; }
++    else { cp = c & 0x07; n = 4; }
++    for (int k = 1; k < n && i + k < s.size(); ++k) cp = (cp << 6) | (s[i + k] & 0x3f);
++    out.push_back(cp);
++    i += n;
++  }
++  return out;
++}
++
++bool IsKanji(char32_t c) {
++  return (c >= 0x4E00 && c <= 0x9FFF) || (c >= 0x3400 && c <= 0x4DBF) ||
++         (c >= 0xF900 && c <= 0xFAFF) || (c >= 0x20000 && c <= 0x2FFFF) ||
++         c == 0x3005 || c == 0x3007;
++}
++
++bool ContainsKanji(absl::string_view s) {
++  for (char32_t c : Codepoints(s)) if (IsKanji(c)) return true;
++  return false;
++}
++
++bool HasLatin(absl::string_view s) {
++  for (char32_t c : Codepoints(s)) {
++    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
++        (c >= 0xFF21 && c <= 0xFF3A) || (c >= 0xFF41 && c <= 0xFF5A)) return true;
++  }
++  return false;
++}
++
++std::string ToKatakana(absl::string_view s) {
++  std::string out;
++  for (char32_t c : Codepoints(s)) {
++    if (c >= 0x3041 && c <= 0x3096) c += 0x60;
++    // UTF-8 encode (BMP is enough for kana)
++    if (c < 0x80) out += static_cast<char>(c);
++    else if (c < 0x800) { out += static_cast<char>(0xC0 | (c >> 6)); out += static_cast<char>(0x80 | (c & 0x3F)); }
++    else if (c < 0x10000) { out += static_cast<char>(0xE0 | (c >> 12)); out += static_cast<char>(0x80 | ((c >> 6) & 0x3F)); out += static_cast<char>(0x80 | (c & 0x3F)); }
++    else { out += static_cast<char>(0xF0 | (c >> 18)); out += static_cast<char>(0x80 | ((c >> 12) & 0x3F)); out += static_cast<char>(0x80 | ((c >> 6) & 0x3F)); out += static_cast<char>(0x80 | (c & 0x3F)); }
++  }
++  return out;
++}
++
++std::string SegmentKey(const mozc::commands::Preedit::Segment& seg) {
++  return seg.has_key() && !seg.key().empty() ? seg.key() : seg.value();
++}
++
++int FocusedIndex(const Output& o) {
++  if (!o.has_preedit()) return -1;
++  for (int i = 0; i < o.preedit().segment_size(); ++i) {
++    if (o.preedit().segment(i).annotation() ==
++        mozc::commands::Preedit::Segment::HIGHLIGHT) return i;
++  }
++  return -1;
++}
++
++bool InConversion(const Output& o) {
++  return !o.live_conversion() && FocusedIndex(o) >= 0;
++}
++
++// From live conversion or composition into conversion with a focused segment.
++Output EnterConversion(uint64_t id, Output o) {
++  if (InConversion(o)) return o;
++  // In live conversion Henkan means "next candidate"; moving the focus is explicit.
++  return SendSpecial(id, o.live_conversion() ? KeyEvent::RIGHT : KeyEvent::HENKAN);
++}
++
++Output FocusSegment(uint64_t id, Output o, int index) {
++  int guard = o.preedit().segment_size() + 2;
++  while (FocusedIndex(o) >= 0 && FocusedIndex(o) < index && guard-- > 0) o = SendSpecial(id, KeyEvent::RIGHT);
++  while (FocusedIndex(o) > index && guard-- > 0) o = SendSpecial(id, KeyEvent::LEFT);
++  return o;
++}
++
++// One line per segment: value TAB key TAB focused(0/1).
++std::string DescribePreedit(const Output& o) {
++  std::string s;
++  if (!o.has_preedit()) return s;
++  const int focused = InConversion(o) ? FocusedIndex(o) : -1;
++  for (int i = 0; i < o.preedit().segment_size(); ++i) {
++    const auto& seg = o.preedit().segment(i);
++    absl::StrAppend(&s, seg.value(), "\t", SegmentKey(seg), "\t", i == focused ? 1 : 0, "\n");
++  }
++  return s;
++}
++
++uint64_t NewHelperSession();
++
++bool EnsureProbe() {
++  if (g_probe_session != 0) {
++    Output o = SendCommand(g_probe_session, SessionCommand::REVERT);
++    if (o.error_code() == Output::SESSION_SUCCESS) return true;
++    g_probe_session = 0;
++  }
++  g_probe_session = NewHelperSession();
++  return g_probe_session != 0;
++}
++
++// A session of the bridge's own, set up like Gboard's (0 when it cannot be made).
++uint64_t NewHelperSession() {
++  Input create;
++  create.set_type(Input::CREATE_SESSION);
++  Command c;
++  *c.mutable_input() = create;
++  g_session_handler->EvalCommand(&c);
++  if (c.output().error_code() != Output::SESSION_SUCCESS || c.output().id() == 0) return 0;
++  const uint64_t id = c.output().id();
++  if (g_has_request) {
++    Input req;
++    req.set_type(Input::SET_REQUEST);
++    *req.mutable_request() = g_last_request;
++    Eval(id, std::move(req));
++  }
++  return id;
++}
++
++struct Cand {
++  std::string value, key;
++  bool has_cost;
++  int cost;
++};
++
++// Mozkey's confidence: the cost gap between the top candidate and the best
++// different kanji alternative for the same reading. INT_MAX when not judged.
++int GapOf(const std::string& reading, const std::vector<Cand>& cands) {
++  if (cands.empty() || !cands[0].has_cost || !ContainsKanji(cands[0].value)) return INT_MAX;
++  const std::string kata = ToKatakana(reading);
++  for (size_t i = 1; i < cands.size(); ++i) {
++    const Cand& c = cands[i];
++    if (!c.has_cost || c.value == cands[0].value) continue;
++    if (!c.key.empty() && !absl::StartsWith(reading, c.key)) continue;
++    if (c.value == reading || c.value == kata || !ContainsKanji(c.value)) continue;
++    return c.cost - cands[0].cost;
++  }
++  return INT_MAX;
++}
++
++// Converts Gboard's current reading in the probe session and returns, per
++// segment: value TAB key TAB gap TAB candidates (separated by 0x1f). Empty
++// when the sentence cannot be analyzed (pending romaji, other segmentation).
++std::string AnalyzeImpl();
++
++std::string Analyze() {
++  const auto t0 = std::chrono::steady_clock::now();
++  std::string r = AnalyzeImpl();
++  TraceLine(absl::StrCat("analyze us=", std::chrono::duration_cast<std::chrono::microseconds>(
++                                             std::chrono::steady_clock::now() - t0).count(),
++                         " ok=", r.empty() ? 0 : 1));
++  return r;
++}
++
++// Analyze's own session. It keeps the last reading typed (back from conversion),
++// so the next analysis types only what changed. Runs on the strip's worker thread
++// and takes the engine one step at a time: Gboard's keys go in between.
++uint64_t g_analyze_session = 0;
++std::string g_analyze_typed;
++Output g_analyze_state;
++
++template <typename F>
++auto Locked(F f) {
++  std::lock_guard<std::mutex> lock(g_engine_mutex);
++  return f();
++}
++
++std::string AnalyzeImpl() {
++  Output target;
++  uint64_t id = 0;
++  bool fresh = false;
++  Locked([&] {
++    if (!g_session_handler || !g_last_output.has_preedit()) return 0;
++    target = g_last_output;
++    if (g_analyze_session == 0) {
++      g_analyze_session = NewHelperSession();
++      fresh = true;
++    }
++    id = g_analyze_session;
++    return 0;
++  });
++  if (id == 0) return "";
++  if (fresh) {
++    g_analyze_typed.clear();
++    g_analyze_state = Output();
++  }
++  std::string reading;
++  for (const auto& seg : target.preedit().segment()) reading += SegmentKey(seg);
++  if (reading.empty() || HasLatin(reading)) return "";
++  auto reset = [&] {
++    Locked([&] { return SendCommand(id, SessionCommand::REVERT); });
++    g_analyze_typed.clear();
++    g_analyze_state = Output();
++  };
++  // Type only the difference from the reading already in the session.
++  const std::vector<char32_t> want = Codepoints(reading), have = Codepoints(g_analyze_typed);
++  size_t common = 0;
++  while (common < want.size() && common < have.size() && want[common] == have[common]) ++common;
++  Output o = g_analyze_state;
++  if (have.size() - common > 4 || (common == 0 && !have.empty())) {
++    o = Locked([&] { return SendCommand(id, SessionCommand::REVERT); });
++    common = 0;
++  } else {
++    for (size_t i = common; i < have.size(); ++i) {
++      o = Locked([&] { return SendSpecial(id, KeyEvent::BACKSPACE); });
++    }
++  }
++  for (size_t i = common; i < want.size(); ++i) {
++    o = Locked([&] { return SendCodepoint(id, want[i]); });
++  }
++  if (o.error_code() != Output::SESSION_SUCCESS) {  // the session went away
++    Locked([&] { g_analyze_session = 0; return 0; });
++    g_analyze_typed.clear();
++    g_analyze_state = Output();
++    return "";
++  }
++  g_analyze_typed = reading;
++  g_analyze_state = o;
++  o = Locked([&] { return EnterConversion(id, o); });
++  const int n = o.has_preedit() ? o.preedit().segment_size() : 0;
++  bool same = InConversion(o) && n == target.preedit().segment_size();
++  for (int i = 0; same && i < n; ++i) {
++    same = SegmentKey(o.preedit().segment(i)) == SegmentKey(target.preedit().segment(i));
++  }
++  std::vector<std::vector<Cand>> lists(n);
++  if (same) {
++    o = Locked([&] { return FocusSegment(id, o, 0); });
++    for (int i = 0; i < n; ++i) {
++      if (FocusedIndex(o) != i) break;
++      for (const auto& w : o.all_candidate_words().candidates()) {
++        lists[i].push_back({w.value(), w.key(), w.has_cost(), w.cost()});
++      }
++      if (i + 1 < n) o = Locked([&] { return SendSpecial(id, KeyEvent::RIGHT); });
++    }
++  }
++  // Back to the reading (Cancel in conversion) for the next analysis.
++  if (InConversion(o)) {
++    const Output back = Locked([&] { return SendSpecial(id, KeyEvent::BACKSPACE); });
++    std::string r;
++    for (const auto& seg : back.preedit().segment()) r += SegmentKey(seg);
++    if (r == reading) {
++      g_analyze_state = back;
++    } else {
++      TraceLine(absl::StrCat("analyze reset: ", r, " != ", reading));
++      reset();
++    }
++  }
++  if (!same) return "";
++  std::string s;
++  for (int i = 0; i < n; ++i) {
++    const auto& seg = target.preedit().segment(i);
++    const std::string key = SegmentKey(seg);
++    absl::StrAppend(&s, seg.value(), "\t", key, "\t", GapOf(key, lists[i]), "\t");
++    int k = 0;
++    for (const Cand& c : lists[i]) {
++      if (k++ >= 40) break;
++      absl::StrAppend(&s, k > 1 ? "\x1f" : "", c.value);
++    }
++    absl::StrAppend(&s, "\n");
++  }
++  return s;
++}
++
++Output EnterConversionFixed(uint64_t id, Output o);
++void TouchSegment(const Output& o, int index);
++
++// Picks [value] for segment [index] in Gboard's own session. Returns the new
++// preedit (DescribePreedit), or empty when it could not.
++std::string SelectInSegment(int index, const std::string& value) {
++  if (!g_session_handler || g_gboard_session == 0 || !g_last_output.has_preedit()) return "";
++  Output o = EnterConversionFixed(g_gboard_session, g_last_output);
++  if (!InConversion(o)) return "";
++  o = FocusSegment(g_gboard_session, o, index);
++  if (FocusedIndex(o) != index) return "";
++  int id = INT_MIN;
++  for (const auto& w : o.all_candidate_words().candidates()) {
++    if (w.value() == value) { id = w.id(); break; }
++  }
++  if (id != INT_MIN) o = SendCommand(g_gboard_session, SessionCommand::SELECT_CANDIDATE, id);
++  if (id != INT_MIN) TouchSegment(o, index);
++  g_last_output = o;
++  g_has_preedit[g_gboard_session] = o.has_preedit();
++  return id == INT_MIN ? "" : DescribePreedit(o);
++}
++
++// Segment focus requested from the strip. Gboard is made to send MOVE_CURSOR
++// (the strip reports a cursor move inside the sentence); that command is
++// answered with the requested segment focused, so Gboard's own candidate bar
++// lists that segment's candidates. While a segment is focused, picking a
++// candidate selects it for that segment instead of committing the sentence.
++int g_pending_focus = -1;
++bool g_segment_mode = false;
++// Segment merge/split from the strip: focus segment [index], then widen it by
++// [amount] reading characters (narrow when negative). Done on the poked cursor move.
++int g_pending_resize_index = -1;
++int g_pending_resize_amount = 0;
++// The strip's "あ" button asked to leave temporary ASCII (Shift-English); done on
++// the cursor move it pokes, so Gboard renders the engine's answer.
++bool g_pending_hiragana = false;
++// The strip's check button asked to fix the sentence as it is (no new line).
++bool g_pending_submit = false;
++// A delayed command the engine asked for (Output::callback: zenz live correction
++// polling, delayed live conversion). Gboard is not trusted to run it: the bridge
++// keeps it, the strip waits the delay and pokes a cursor move, which runs it.
++bool g_has_callback = false;
++mozc::commands::SessionCommand g_callback;
++int g_callback_delay = -1;     // announced to the strip, -1 when taken
++bool g_pending_callback = false;  // the strip poked for it
++// When the strip last asked for a poked cursor move. A poke Gboard drops (the
++// cursor is already there) would leave its request behind, and the user's next
++// tap would be taken for the poke: requests expire.
++std::chrono::steady_clock::time_point g_pending_at;
++void MarkPending() { g_pending_at = std::chrono::steady_clock::now(); }
++
++// Insertion inside a live-converted sentence. The engine's cursor counts
++// reading characters, Gboard's counts displayed ones: the bridge converts.
++// g_inner_tail is the reading length after the engine's cursor (0: at the end);
++// g_display_cursor is the displayed cursor for SoftCommit (-1: at the end).
++size_t g_inner_tail = 0;
++int g_display_cursor = -1;
++// Where the user tapped in the sentence (displayed offset; -1: nothing pending).
++// Gboard moves the engine's cursor only when the tap differs from where it
++// believes the cursor is, and after rewriting the sentence it believes it is at
++// the end. A tap there would leave the engine's cursor inside: the next key
++// first moves it to the tap.
++int g_tap_cursor = -1;
++// An arrow key at an edge of the sentence fixed it: SoftCommit then moves the
++// editor's cursor one character that way (-1 left, 1 right).
++int g_edge_move = 0;
++
++size_t CharLen(absl::string_view s) {
++  size_t n = 0;
++  for (unsigned char c : s) n += (c & 0xC0) != 0x80;
++  return n;
++}
++
++// Inside one segment, the kana before and after its kanji core match the reading
++// character by character (マモー/まもー, 書きます/かきます); only the core itself
++// (書, 東京) has no character-level mapping.
++struct SegmentAlign {
++  size_t v, k;     // displayed / reading lengths
++  size_t prefix;   // matching characters at the start
++  size_t suffix;   // matching characters at the end
++};
++
++char32_t FoldKana(char32_t c) {
++  return (c >= 0x30A1 && c <= 0x30F6) ? c - 0x60 : c;  // katakana -> hiragana
++}
++
++SegmentAlign Align(const mozc::commands::Preedit::Segment& seg) {
++  const std::vector<char32_t> v = Codepoints(seg.value());
++  const std::vector<char32_t> k = Codepoints(seg.key());
++  SegmentAlign a{v.size(), k.size(), 0, 0};
++  const size_t n = std::min(v.size(), k.size());
++  while (a.prefix < n && FoldKana(v[a.prefix]) == FoldKana(k[a.prefix])) ++a.prefix;
++  if (a.prefix == v.size() && a.prefix == k.size()) return a;
++  while (a.suffix < n - a.prefix &&
++         FoldKana(v[v.size() - 1 - a.suffix]) == FoldKana(k[k.size() - 1 - a.suffix])) {
++    ++a.suffix;
++  }
++  return a;
++}
++
++// Displayed offset -> reading offset. Inside a kanji core the offset snaps to
++// one of its edges: bias < 0 the start, bias > 0 the end, 0 the nearer one.
++size_t DisplayToReading(const mozc::commands::Preedit& p, size_t offset, int bias = 0) {
++  size_t d = 0, r = 0;
++  for (const auto& seg : p.segment()) {
++    const SegmentAlign a = Align(seg);
++    if (offset <= d) return r;
++    if (offset < d + a.v) {
++      const size_t o = offset - d;
++      if (o <= a.prefix) return r + o;
++      if (o >= a.v - a.suffix) return r + a.k - (a.v - o);
++      const size_t core = a.v - a.prefix - a.suffix;
++      const bool to_start = bias < 0 || (bias == 0 && (o - a.prefix) * 2 < core);
++      return to_start ? r + a.prefix : r + a.k - a.suffix;
++    }
++    d += a.v;
++    r += a.k;
++  }
++  return r;
++}
++
++// Reading offset -> displayed offset (inside a kanji core: after the core).
++size_t ReadingToDisplay(const mozc::commands::Preedit& p, size_t reading) {
++  size_t d = 0, r = 0;
++  for (const auto& seg : p.segment()) {
++    const SegmentAlign a = Align(seg);
++    if (reading <= r) return d;
++    if (reading < r + a.k) {
++      const size_t o = reading - r;
++      if (o <= a.prefix) return d + o;
++      if (o >= a.k - a.suffix) return d + a.v - (a.k - o);
++      return d + a.v - a.suffix;
++    }
++    d += a.v;
++    r += a.k;
++  }
++  return d;
++}
++
++size_t DisplayLength(const mozc::commands::Preedit& p) {
++  size_t d = 0;
++  for (const auto& seg : p.segment()) d += CharLen(seg.value());
++  return d;
++}
++
++size_t ReadingLength(const mozc::commands::Preedit& p) {
++  size_t r = 0;
++  for (const auto& seg : p.segment()) r += CharLen(seg.key());
++  return r;
++}
++
++// ---- Segments the user fixed in the strip (merged, split or picked a candidate).
++// Picking a segment puts the engine into conversion, where typing would commit the
++// sentence. Instead the bridge remembers what the user fixed, goes back to the
++// reading, and the sentence goes on in live conversion; each fixed segment is put
++// back (same reading at the same place) in what is shown and what is committed.
++struct FixedSegment {
++  size_t offset;  // reading characters before it
++  std::string key, value;
++};
++std::vector<FixedSegment> g_fixed;
++std::set<size_t> g_touched;   // reading offsets of segments touched in segment mode
++size_t g_fixed_total = 0;     // reading length g_fixed's offsets refer to
++
++size_t SegStart(const Output& o, int index) {
++  size_t s = 0;
++  for (int i = 0; i < index && i < o.preedit().segment_size(); ++i) {
++    s += CharLen(SegmentKey(o.preedit().segment(i)));
++  }
++  return s;
++}
++
++void TouchSegment(const Output& o, int index) {
++  if (index >= 0 && o.has_preedit() && index < o.preedit().segment_size()) {
++    g_touched.insert(SegStart(o, index));
++  }
++}
++
++Output ResizeFocused(uint64_t id, Output o, int amount) {
++  const KeyEvent::SpecialKey key = amount > 0 ? KeyEvent::VIRTUAL_RIGHT : KeyEvent::VIRTUAL_LEFT;
++  for (int n = std::abs(amount); n > 0 && InConversion(o); --n) o = SendSpecial(id, key);
++  return o;
++}
++
++// Puts the fixed segments back into a converted sentence in session [id].
++Output ApplyFixed(uint64_t id, Output o, const std::vector<FixedSegment>& list) {
++  // Boundaries first, left to right: a resize converts again what follows it.
++  for (const FixedSegment& f : list) {
++    if (!InConversion(o)) return o;
++    int i = 0;
++    size_t start = 0, len = 0;
++    for (; i < o.preedit().segment_size(); ++i) {
++      len = CharLen(SegmentKey(o.preedit().segment(i)));
++      if (f.offset < start + len) break;
++      start += len;
++    }
++    if (i >= o.preedit().segment_size()) break;
++    if (start < f.offset) {  // a segment runs into it: end that one where it starts
++      o = FocusSegment(id, o, i);
++      if (FocusedIndex(o) != i) continue;
++      o = ResizeFocused(id, o, -static_cast<int>(start + len - f.offset));
++      ++i;
++    }
++    o = FocusSegment(id, o, i);
++    if (FocusedIndex(o) != i || SegStart(o, i) != f.offset) continue;
++    o = ResizeFocused(id, o, static_cast<int>(CharLen(f.key)) -
++                                 static_cast<int>(CharLen(SegmentKey(o.preedit().segment(i)))));
++  }
++  // Then the values.
++  for (const FixedSegment& f : list) {
++    if (!InConversion(o)) return o;
++    int i = 0;
++    for (; i < o.preedit().segment_size(); ++i) {
++      if (SegStart(o, i) == f.offset && SegmentKey(o.preedit().segment(i)) == f.key) break;
++    }
++    if (i >= o.preedit().segment_size() || o.preedit().segment(i).value() == f.value) continue;
++    o = FocusSegment(id, o, i);
++    if (FocusedIndex(o) != i) continue;
++    for (const auto& w : o.all_candidate_words().candidates()) {
++      if (w.value() == f.value) {
++        o = SendCommand(id, SessionCommand::SELECT_CANDIDATE, w.id());
++        break;
++      }
++    }
++  }
++  return o;
++}
++
++// Remembers the touched segments of a converted sentence as fixed.
++void CaptureFixed(const Output& o) {
++  g_fixed.clear();
++  size_t start = 0;
++  for (const auto& seg : o.preedit().segment()) {
++    const std::string key = SegmentKey(seg);
++    if (g_touched.count(start)) g_fixed.push_back({start, key, seg.value()});
++    start += CharLen(key);
++  }
++  g_touched.clear();
++  g_fixed_total = start;
++}
++
++// ShowFixed: the part of the sentence up to the last fixed segment is converted
++// once (with the fixed segments) and kept; only the reading after it goes through
++// live conversion again on each key, in a session of its own that keeps it typed.
++uint64_t g_fixed_session = 0;
++std::string g_fixed_typed;      // reading typed in g_fixed_session
++Output g_fixed_state;           // g_fixed_session's last output
++std::string g_prefix_key;       // reading + fixed segments that g_prefix_segs is for
++std::vector<FixedSegment> g_prefix_segs;  // their conversion
++
++std::string FixedCacheKey(const std::string& prefix) {
++  std::string k = prefix;
++  for (const FixedSegment& f : g_fixed) absl::StrAppend(&k, "\x1f", f.offset, ":", f.key, "=", f.value);
++  return k;
++}
++
++void ClearFixed() {
++  if (!g_fixed_typed.empty() && g_fixed_session != 0) {
++    SendCommand(g_fixed_session, SessionCommand::REVERT);
++  }
++  g_fixed_typed.clear();
++  g_fixed_state = Output();
++  g_prefix_key.clear();
++  g_fixed.clear();
++  g_touched.clear();
++  g_fixed_total = 0;
++}
++
++std::string ReadingOf(const Output& o) {
++  std::string r;
++  for (const auto& seg : o.preedit().segment()) r += SegmentKey(seg);
++  return r;
++}
++
++// Splits a reading into its kana body and pending romaji at its end ("にしなk").
++// False when there is Latin inside the body (Shift-English): not handled.
++bool SplitReading(const std::string& reading, std::string* body, std::string* tail) {
++  size_t n = reading.size();  // ASCII bytes never occur inside a UTF-8 sequence
++  while (n > 0 && static_cast<unsigned char>(reading[n - 1]) < 0x80) --n;
++  *body = reading.substr(0, n);
++  *tail = reading.substr(n);
++  return !HasLatin(*body);
++}
++
++// Fixed segments whose reading is no longer where it was (text inserted before
++// them moves them by the length change; anything else drops them).
++void RelocateFixed(const std::string& body) {
++  const std::vector<char32_t> cps = Codepoints(body);
++  const size_t total = cps.size();
++  const long delta = static_cast<long>(total) - static_cast<long>(g_fixed_total);
++  auto at = [&](size_t offset, const std::string& key) {
++    const std::vector<char32_t> k = Codepoints(key);
++    if (offset + k.size() > total) return false;
++    for (size_t i = 0; i < k.size(); ++i) if (cps[offset + i] != k[i]) return false;
++    return true;
++  };
++  std::vector<FixedSegment> kept;
++  for (FixedSegment f : g_fixed) {
++    if (at(f.offset, f.key)) {
++      kept.push_back(f);
++    } else if (static_cast<long>(f.offset) + delta >= 0 && at(f.offset + delta, f.key)) {
++      f.offset += delta;
++      kept.push_back(f);
++    }
++  }
++  g_fixed = kept;
++  g_fixed_total = total;
++}
++
++// Live conversion as Gboard is shown it: with the fixed segments put back
++// (converted in the probe session, so Gboard's session stays as it is).
++// Segments (offset, key, value) of a converted output.
++std::vector<FixedSegment> SegmentsOf(const Output& o, size_t offset) {
++  std::vector<FixedSegment> v;
++  for (const auto& seg : o.preedit().segment()) {
++    v.push_back({offset, SegmentKey(seg), seg.value()});
++    offset += CharLen(SegmentKey(seg));
++  }
++  return v;
++}
++
++// [prefix] converted with the fixed segments (probe session).
++bool ConvertPrefix(const std::string& prefix, std::vector<FixedSegment>* segs) {
++  if (!EnsureProbe()) return false;
++  Output o;
++  for (char32_t cp : Codepoints(prefix)) o = SendCodepoint(g_probe_session, cp);
++  o = EnterConversion(g_probe_session, o);
++  if (InConversion(o)) o = ApplyFixed(g_probe_session, o, g_fixed);
++  SendCommand(g_probe_session, SessionCommand::REVERT);
++  if (!InConversion(o) || ReadingOf(o) != prefix) return false;
++  *segs = SegmentsOf(o, 0);
++  return true;
++}
++
++// [rest] in live conversion, in g_fixed_session: types only what changed since last time.
++Output ConvertRest(const std::string& rest) {
++  if (g_fixed_session == 0) {
++    g_fixed_session = NewHelperSession();
++    g_fixed_typed.clear();
++    g_fixed_state = Output();
++    if (g_fixed_session == 0) return Output();
++  }
++  const uint64_t id = g_fixed_session;
++  if (rest == g_fixed_typed) return g_fixed_state;
++  const std::vector<char32_t> want = Codepoints(rest), have = Codepoints(g_fixed_typed);
++  size_t common = 0;
++  while (common < want.size() && common < have.size() && want[common] == have[common]) ++common;
++  Output o;
++  if (have.size() - common > 4 || (common == 0 && !have.empty())) {
++    o = SendCommand(id, SessionCommand::REVERT);
++    common = 0;
++  } else {
++    for (size_t i = common; i < have.size(); ++i) o = SendSpecial(id, KeyEvent::BACKSPACE);
++  }
++  for (size_t i = common; i < want.size(); ++i) o = SendCodepoint(id, want[i]);
++  if (o.error_code() != Output::SESSION_SUCCESS) {  // the session went away
++    g_fixed_session = 0;
++    g_fixed_typed.clear();
++    g_fixed_state = Output();
++    return Output();
++  }
++  g_fixed_typed = rest;
++  g_fixed_state = o;
++  return o;
++}
++
++void AddSegment(mozc::commands::Preedit* p, const std::string& value, const std::string& key) {
++  auto* s = p->add_segment();
++  s->set_annotation(mozc::commands::Preedit::Segment::UNDERLINE);
++  s->set_value(value);
++  s->set_value_length(CharLen(value));
++  s->set_key(key);
++}
++
++void ShowFixed(Output* out) {
++  const auto t0 = std::chrono::steady_clock::now();
++  std::string body, tail;
++  if (!SplitReading(ReadingOf(*out), &body, &tail)) {
++    // English typed with Shift inside the sentence: fine after the fixed part.
++    body = ReadingOf(*out);
++    tail.clear();
++  }
++  if (body.empty()) return;
++  RelocateFixed(body);
++  if (g_fixed.empty()) return;
++  size_t end = 0;  // reading up to the end of the last fixed segment
++  for (const FixedSegment& f : g_fixed) end = std::max(end, f.offset + CharLen(f.key));
++  if (end > CharLen(body)) return;
++  size_t cut = 0;  // byte offset of reading character [end]
++  for (size_t n = 0; cut < body.size(); ++cut) {
++    if ((static_cast<unsigned char>(body[cut]) & 0xC0) != 0x80 && n++ == end) break;
++  }
++  const std::string prefix = body.substr(0, cut), rest = body.substr(cut);
++  if (HasLatin(prefix)) return;
++  const std::string key = FixedCacheKey(prefix);
++  if (key != g_prefix_key) {
++    g_prefix_key.clear();
++    // Fixed segments that cover the prefix end to end (a kept zenz correction) are
++    // the prefix as it is: no conversion, and values Mozc does not have survive.
++    std::vector<FixedSegment> sorted = g_fixed;
++    std::sort(sorted.begin(), sorted.end(),
++              [](const FixedSegment& a, const FixedSegment& b) { return a.offset < b.offset; });
++    size_t at = 0;
++    std::string keys;
++    for (const FixedSegment& f : sorted) {
++      if (f.offset != at) break;
++      at += CharLen(f.key);
++      keys += f.key;
++    }
++    if (at == end && keys == prefix) {
++      g_prefix_segs = sorted;
++    } else if (!ConvertPrefix(prefix, &g_prefix_segs)) {
++      return;
++    }
++    g_prefix_key = key;
++  }
++  // When Gboard's own live conversion has a segment boundary right where the
++  // prefix ends, its segments after it are the rest as is: nothing to convert.
++  std::vector<FixedSegment> own;
++  {
++    size_t at = 0;
++    int from = -1;
++    for (int i = 0; i < out->preedit().segment_size(); ++i) {
++      if (at == end) { from = i; break; }
++      at += CharLen(SegmentKey(out->preedit().segment(i)));
++    }
++    if (from >= 0) {
++      for (int i = from; i < out->preedit().segment_size(); ++i) {
++        const auto& seg = out->preedit().segment(i);
++        own.push_back({0, SegmentKey(seg), seg.value()});
++      }
++    }
++  }
++  const bool use_own = !own.empty() || rest.empty() && tail.empty();
++  Output r;
++  if (!use_own && !rest.empty()) {
++    r = ConvertRest(rest);
++    if (r.has_preedit() && ReadingOf(r) != rest) r.clear_preedit();
++  }
++  auto* p = out->mutable_preedit();
++  p->clear_segment();
++  for (const FixedSegment& f : g_prefix_segs) AddSegment(p, f.value, f.key);
++  if (use_own) {
++    for (const FixedSegment& f : own) AddSegment(p, f.value, f.key);
++    p->set_cursor(DisplayLength(*p));
++    TraceLine(absl::StrCat("showfixed own us=", std::chrono::duration_cast<std::chrono::microseconds>(
++                                                     std::chrono::steady_clock::now() - t0).count()));
++    return;
++  }
++  if (r.has_preedit()) {
++    for (const auto& seg : r.preedit().segment()) AddSegment(p, seg.value(), SegmentKey(seg));
++  } else if (!rest.empty()) {
++    AddSegment(p, rest, rest);
++  }
++  if (!tail.empty()) AddSegment(p, tail, tail);
++  p->set_cursor(DisplayLength(*p));
++  TraceLine(absl::StrCat("showfixed us=", std::chrono::duration_cast<std::chrono::microseconds>(
++                                               std::chrono::steady_clock::now() - t0).count(),
++                         " rest=", CharLen(rest)));
++}
++
++// Gboard's session into conversion, segmented and converted as it is shown
++// (ShowFixed), so the strip's segments and the session's are the same.
++Output EnterConversionFixed(uint64_t id, Output o) {
++  const bool was_live = o.live_conversion();
++  const Output shown = o;
++  o = EnterConversion(id, o);
++  if (was_live && InConversion(o) && !g_fixed.empty()) {
++    std::string body, tail;
++    if (SplitReading(ReadingOf(shown), &body, &tail) && tail.empty()) {
++      o = ApplyFixed(id, o, SegmentsOf(shown, 0));
++    } else {
++      o = ApplyFixed(id, o, g_fixed);
++    }
++    for (const FixedSegment& f : g_fixed) g_touched.insert(f.offset);
++  }
++  return o;
++}
++
++std::string ValueOf(const Output& o) {
++  std::string v;
++  for (const auto& seg : o.preedit().segment()) v += seg.value();
++  return v;
++}
++
++// Commits [shown]'s text as it is (the engine's session is reset): for a sentence
++// with values Mozc cannot convert to, such as a kept zenz correction.
++Output CommitAsShown(uint64_t id, const Output& shown) {
++  const std::string value = ValueOf(shown), key = ReadingOf(shown);
++  Output o = SendCommand(id, SessionCommand::REVERT);
++  o.clear_preedit();
++  o.clear_candidate_window();
++  o.clear_all_candidate_words();
++  auto* r = o.mutable_result();
++  r->set_type(mozc::commands::Result::STRING);
++  r->set_value(value);
++  r->set_key(key);
++  o.set_consumed(true);
++  return o;
++}
++
++// Commits the sentence as shown: with the fixed segments when there are some.
++Output SubmitSentence(uint64_t id) {
++  if (!g_fixed.empty() && g_last_output.live_conversion() && g_last_output.has_preedit()) {
++    const Output shown = g_last_output;
++    Output o = EnterConversionFixed(id, shown);
++    if (InConversion(o) && ValueOf(o) == ValueOf(shown)) return SendCommand(id, SessionCommand::SUBMIT);
++    return CommitAsShown(id, shown);
++  }
++  return SendCommand(id, SessionCommand::SUBMIT);
++}
++
++// Zenz live correction comes as one segment over the whole sentence. It is put
++// back onto the segments live conversion showed just before (g_zenz_baseline),
++// so the strip keeps its segments; typing on keeps it (g_zenz_segs become fixed).
++std::vector<mozc::session::ZenzBaselineSegment> g_zenz_baseline;
++std::vector<FixedSegment> g_zenz_segs;  // the visible correction, segmented
++
++// False when the correction changes a fixed segment: it is not shown then.
++bool SegmentZenz(Output* out) {
++  g_zenz_segs.clear();
++  const std::string key = ReadingOf(*out), value = ValueOf(*out);
++  if (!g_prefix_key.empty()) {
++    std::string kept;
++    for (const FixedSegment& f : g_prefix_segs) kept += f.value;
++    if (!absl::StartsWith(value, kept)) return false;
++  }
++  std::vector<FixedSegment> segs;
++  std::vector<mozc::session::ZenzBaselineSegment> baseline;
++  if (mozc::session::ReconcileZenzBaselineKeysForRequest(g_zenz_baseline, key, &baseline)) {
++    const mozc::session::ZenzSegmentProjection proj =
++        mozc::session::ProjectZenzValueToMozcSegments(baseline, key, value);
++    if (proj.success) {
++      size_t offset = 0;
++      for (const auto& ps : proj.segments) {
++        segs.push_back({offset, ps.key, ps.zenz_value});
++        offset += CharLen(ps.key);
++      }
++    }
++  }
++  if (segs.empty()) segs.push_back({0, key, value});
++  auto* p = out->mutable_preedit();
++  p->clear_segment();
++  for (const FixedSegment& f : segs) AddSegment(p, f.value, f.key);  // underlined, none focused
++  p->set_cursor(DisplayLength(*p));
++  TraceLine(absl::StrCat("zenz segments=", segs.size(), " baseline=", g_zenz_baseline.size()));
++  g_zenz_segs = std::move(segs);
++  return true;
++}
++
++// Shift-English inside a Japanese sentence: the composer's input mode is ASCII
++// only until it comes back to its comeback mode (hiragana).
++bool InTemporaryAscii(const Output& o) {
++  if (!o.has_status()) return false;
++  const auto mode = o.status().mode();
++  return (mode == mozc::commands::HALF_ASCII || mode == mozc::commands::FULL_ASCII) &&
++         o.status().comeback_mode() != mode;
++}
++
++// Shift-English stops live conversion: the engine shows the whole sentence as
++// one unconverted run until Japanese is typed again. Keep the segments shown
++// before the English and put only the rest as typed after them.
++void KeepSegmentsBeforeAscii(Output* out) {
++  const std::string reading = ReadingOf(*out), raw = ValueOf(*out);
++  std::vector<FixedSegment> keep;
++  std::string at;
++  for (const auto& seg : g_last_output.preedit().segment()) {
++    const std::string k = SegmentKey(seg);
++    if (k.empty() || HasLatin(k) || !absl::StartsWith(reading, at + k)) break;
++    at += k;
++    keep.push_back({0, k, seg.value()});
++  }
++  if (keep.empty() || !absl::StartsWith(raw, at)) return;
++  const std::string rest_key = reading.substr(at.size()), rest = raw.substr(at.size());
++  auto* p = out->mutable_preedit();
++  p->clear_segment();
++  for (const FixedSegment& f : keep) AddSegment(p, f.value, f.key);
++  if (!rest.empty()) AddSegment(p, rest, rest_key);
++  p->set_cursor(DisplayLength(*p));
++  TraceLine(absl::StrCat("ascii run keeps ", keep.size(), " segments"));
++}
++
++Output SwitchToHiragana(uint64_t id) {
++  Input in;
++  in.set_type(Input::SEND_COMMAND);
++  in.mutable_command()->set_type(SessionCommand::SWITCH_COMPOSITION_MODE);
++  in.mutable_command()->set_composition_mode(mozc::commands::HIRAGANA);
++  return Eval(id, std::move(in));
++}
++
++bool IsPunctuationKey(const Input& in) {
++  if (in.type() != Input::SEND_KEY || !in.has_key() || in.key().has_special_key() ||
++      in.key().modifier_keys_size() > 0) {
++    return false;
++  }
++  const std::string& str = in.key().key_string();
++  if (!str.empty()) {
++    return str == "," || str == "." || str == "、" || str == "。" ||
++           str == "，" || str == "．";
++  }
++  if (!in.key().has_key_code()) return false;
++  const uint32_t c = in.key().key_code();
++  return c == ',' || c == '.' || c == 0x3001 || c == 0x3002 || c == 0xFF0C || c == 0xFF0E;
++}
++
++// Gboard shows the first suggestion, which is just the typed sentence, at the
++// left of its bar. Mozkey writes the sentence into the text already: drop it.
++void DropEcho(Output* out) {
++  if (!out->has_preedit() || !out->has_all_candidate_words()) return;
++  auto* list = out->mutable_all_candidate_words();
++  if (list->category() == mozc::commands::CONVERSION) return;
++  std::string text;
++  for (const auto& seg : out->preedit().segment()) text += seg.value();
++  auto* cands = list->mutable_candidates();
++  int kept = 0;
++  for (int i = 0; i < cands->size(); ++i) {
++    if (cands->Get(i).value() == text) continue;
++    if (kept != i) cands->SwapElements(kept, i);
++    ++kept;
++  }
++  if (kept == cands->size()) return;
++  while (cands->size() > kept) cands->RemoveLast();
++  for (int i = 0; i < cands->size(); ++i) cands->Mutable(i)->set_index(i);
++  list->clear_focused_index();
++}
++
++// The device may drop this app's logcat lines, so traces also go to a file in
++// the app's external files dir (adb pull /sdcard/Android/data/<pkg>/files/trace.log).
++void TraceLine(const std::string& s) {
++  __android_log_print(ANDROID_LOG_INFO, "MozkeyBridge", "%s", s.c_str());
++  static const char kPath[] =
++      "/sdcard/Android/data/dev.mozkey.pixelboard/files/trace.log";
++  FILE* f = fopen(kPath, "a");
++  if (!f) return;
++  fseek(f, 0, SEEK_END);
++  if (ftell(f) > 4 * 1024 * 1024) {
++    fclose(f);
++    f = fopen(kPath, "w");
++    if (!f) return;
++  }
++  fputs(s.c_str(), f);
++  fputc('\n', f);
++  fclose(f);
++}
++
++// Bridge-mode trace of what Gboard asks and what the engine answers.
++void TraceCommand(const mozc::commands::Command& c) {
++  const auto& in = c.input();
++  const auto& out = c.output();
++  std::string s = absl::StrCat("in type=", in.type());
++  if (in.has_key()) {
++    absl::StrAppend(&s, " key code=", in.key().key_code(), " special=",
++                    in.key().special_key(), " str=", in.key().key_string(),
++                    " mods=", in.key().modifier_keys_size());
++  }
++  if (in.has_command()) {
++    absl::StrAppend(&s, " cmd=", in.command().type(), " id=", in.command().id(),
++                    " pos=", in.command().cursor_position(),
++                    " text=", in.command().text());
++  }
++  absl::StrAppend(&s, " | out mode=", out.status().mode(), "/",
++                  out.status().comeback_mode(), " consumed=", out.consumed(),
++                  " live=", out.live_conversion());
++  if (out.has_result()) absl::StrAppend(&s, " result=", out.result().value());
++  if (out.has_preedit()) {
++    absl::StrAppend(&s, " preedit=");
++    for (const auto& seg : out.preedit().segment()) {
++      absl::StrAppend(&s, "[", seg.value(), "]");
++    }
++  }
++  if (out.has_candidate_window()) {
++    const auto& w = out.candidate_window();
++    absl::StrAppend(&s, " window(focus=",
++                    w.has_focused_index() ? static_cast<int>(w.focused_index()) : -1,
++                    " size=", w.size(), " n=", w.candidate_size(),
++                    " cat=", w.category(), "):");
++    int n = 0;
++    for (const auto& cand : w.candidate()) {
++      if (n++ >= 6) break;
++      absl::StrAppend(&s, " ", cand.id(), "=", cand.value());
++    }
++  }
++  if (out.has_all_candidate_words()) {
++    const auto& l = out.all_candidate_words();
++    absl::StrAppend(&s, " all(cat=", l.category(), " focus=", l.focused_index(),
++                    " n=", l.candidates_size(), "):");
++    int n = 0;
++    for (const auto& cand : l.candidates()) {
++      if (n++ >= 8) break;
++      absl::StrAppend(&s, " ", cand.id(), "=", cand.value());
++    }
++  }
++  if (out.has_callback()) {
++    absl::StrAppend(&s, " callback=", out.callback().session_command().type(),
++                    "@", out.callback().delay_millisec());
++  }
++  TraceLine(s);
++}
++
+ // Concrete implementation for MozcJni.evalCommand
+ jbyteArray JNICALL evalCommand(JNIEnv* env, jclass clazz,
+                                jbyteArray in_bytes_array) {
++  const auto t_in = std::chrono::steady_clock::now();
+   jbyte* in_bytes = env->GetByteArrayElements(in_bytes_array, nullptr);
+   const jsize in_size = env->GetArrayLength(in_bytes_array);
+   mozc::commands::Command command;
+   command.ParseFromArray(in_bytes, in_size);
++  if (g_mozkey_bridge_mode && command.input().has_config()) {
++    ForceMozkeyConfig(command.mutable_input()->mutable_config());
++  }
++  if (g_mozkey_bridge_mode && command.input().has_request()) {
++    // Gboard lists every candidate it gets, but during live conversion only the
++    // visible page carries ids the engine accepts. One page holds them all.
++    command.mutable_input()->mutable_request()->set_candidate_page_size(500);
++    // Gboard turns this off; then a backspace in Shift-English drops back to
++    // hiragana and re-reads the English as romaji (Sharura -> SHARUR).
++    TraceLine(absl::StrCat("request update_input_mode_from_surrounding_text=",
++                           command.input().request().update_input_mode_from_surrounding_text()));
++    command.mutable_input()->mutable_request()->set_update_input_mode_from_surrounding_text(true);
++  }
++  std::lock_guard<std::mutex> lock(g_engine_mutex);
++  const auto t_locked = std::chrono::steady_clock::now();
++  if (g_mozkey_bridge_mode && command.input().type() == Input::SET_REQUEST &&
++      command.input().has_request()) {
++    g_last_request = command.input().request();
++    g_has_request = true;
++  }
++  bool enter_submit = false;
++  if (g_mozkey_bridge_mode && IsPlainVirtualEnter(command.input()) &&
++      g_has_preedit[command.input().id()]) {
++    mozc::commands::Input* in = command.mutable_input();
++    in->clear_key();
++    in->set_type(mozc::commands::Input::SEND_COMMAND);
++    in->mutable_command()->set_type(mozc::commands::SessionCommand::SUBMIT);
++    enter_submit = true;
++  }
++  bool handled = false;
++  if (g_mozkey_bridge_mode && g_session_handler) {
++    const Input& in = command.input();
++    const bool move_cursor = in.type() == Input::SEND_COMMAND &&
++        in.command().type() == SessionCommand::MOVE_CURSOR;
++    if (move_cursor && t_in - g_pending_at > std::chrono::milliseconds(1000) &&
++        (g_pending_callback || g_pending_submit || g_pending_hiragana || g_pending_focus >= 0 ||
++         g_pending_resize_index >= 0)) {
++      TraceLine("stale poke request dropped");
++      g_pending_callback = g_pending_submit = g_pending_hiragana = false;
++      g_pending_focus = g_pending_resize_index = -1;
++      g_pending_resize_amount = 0;
++    }
++    if (move_cursor || !g_last_output.has_preedit()) {
++      g_tap_cursor = -1;  // Gboard moved it itself
++    } else if (g_tap_cursor >= 0 && in.type() == Input::SEND_KEY && in.id() == g_gboard_session &&
++               !g_segment_mode && !InConversion(g_last_output)) {
++      const auto& p = g_last_output.preedit();
++      const size_t total = ReadingLength(p);
++      const size_t tap = std::min<size_t>(g_tap_cursor, DisplayLength(p));
++      const size_t reading = g_last_output.live_conversion() ? DisplayToReading(p, tap)
++                                                             : std::min(tap, total);
++      const size_t now = total - std::min(g_inner_tail, total);
++      g_tap_cursor = -1;
++      if (reading != now) {
++        TraceLine(absl::StrCat("tap cursor ", now, " -> ", reading));
++        Input mi;
++        mi.set_type(Input::SEND_COMMAND);
++        mi.mutable_command()->set_type(SessionCommand::MOVE_CURSOR);
++        mi.mutable_command()->set_cursor_position(reading);
++        Eval(in.id(), std::move(mi));
++        g_inner_tail = total - reading;
++      }
++    }
++    // The zenz poke goes to the end of the sentence; a move anywhere else is the user's.
++    const bool callback_poke = move_cursor && g_pending_callback && g_last_output.has_preedit() &&
++        in.command().cursor_position() >= DisplayLength(g_last_output.preedit());
++    const bool submit_cand = in.type() == Input::SEND_COMMAND &&
++        in.command().type() == SessionCommand::SUBMIT_CANDIDATE;
++    const bool select_cand = in.type() == Input::SEND_COMMAND &&
++        in.command().type() == SessionCommand::SELECT_CANDIDATE;
++    const bool arrow = in.type() == Input::SEND_KEY && in.has_key() &&
++        in.key().has_special_key() && in.key().modifier_keys_size() == 0 &&
++        (in.key().special_key() == KeyEvent::LEFT ||
++         in.key().special_key() == KeyEvent::RIGHT ||
++         in.key().special_key() == KeyEvent::VIRTUAL_LEFT ||   // Gboard's arrow keys
++         in.key().special_key() == KeyEvent::VIRTUAL_RIGHT);
++    if (arrow && g_segment_mode) {
++      // A segment picked in the strip: arrows go to the next segment. Gboard's
++      // virtual arrows would resize the segment instead; send plain ones.
++      const bool left = in.key().special_key() == KeyEvent::LEFT ||
++                        in.key().special_key() == KeyEvent::VIRTUAL_LEFT;
++      command.mutable_input()->mutable_key()->set_special_key(
++          left ? KeyEvent::LEFT : KeyEvent::RIGHT);
++    } else if (arrow && in.id() == g_gboard_session && g_last_output.has_preedit() &&
++               !InConversion(g_last_output)) {
++      // Arrows move the text cursor inside the sentence, not through candidates.
++      const auto& p = g_last_output.preedit();
++      const bool left = in.key().special_key() == KeyEvent::LEFT ||
++                        in.key().special_key() == KeyEvent::VIRTUAL_LEFT;
++      const size_t total = ReadingLength(p);
++      const size_t now = total - std::min(g_inner_tail, total);
++      const size_t shown = ReadingToDisplay(p, now);
++      if ((left && shown == 0) || (!left && shown >= DisplayLength(p))) {
++        // At an edge: fix the sentence and step out of it.
++        *command.mutable_output() = SubmitSentence(in.id());
++        g_edge_move = left ? -1 : 1;
++      } else {
++        size_t to = DisplayToReading(p, left ? shown - 1 : shown + 1, left ? -1 : 1);
++        if (to == now) to = left ? now - 1 : now + 1;
++        Input mi;
++        mi.set_type(Input::SEND_COMMAND);
++        mi.mutable_command()->set_type(SessionCommand::MOVE_CURSOR);
++        mi.mutable_command()->set_cursor_position(to);
++        g_inner_tail = total - to;
++        *command.mutable_output() = Eval(in.id(), std::move(mi));
++      }
++      command.mutable_output()->set_consumed(true);
++      g_segment_mode = false;
++      g_pending_focus = -1;
++      handled = true;
++    } else if (move_cursor && g_pending_submit && in.id() == g_gboard_session) {
++      g_pending_submit = false;
++      g_pending_hiragana = false;
++      g_segment_mode = false;
++      g_pending_focus = -1;
++      *command.mutable_output() = SubmitSentence(in.id());
++      command.mutable_output()->set_consumed(true);
++      handled = true;
++    } else if (callback_poke && in.id() == g_gboard_session) {
++      g_pending_callback = false;
++      // Zenz corrects the sentence as typed to its end: not while the cursor is inside it.
++      if (g_has_callback && g_inner_tail == 0) {
++        g_has_callback = false;
++        Input ci;
++        ci.set_type(Input::SEND_COMMAND);
++        *ci.mutable_command() = g_callback;
++        *command.mutable_output() = Eval(in.id(), std::move(ci));
++      } else {
++        g_has_callback = false;
++        *command.mutable_output() = g_last_output;
++        command.mutable_output()->clear_result();
++      }
++      command.mutable_output()->set_consumed(true);
++      handled = true;
++    } else if (move_cursor && g_pending_hiragana && in.id() == g_gboard_session) {
++      g_pending_hiragana = false;
++      g_segment_mode = false;
++      g_pending_focus = -1;
++      Output o = SwitchToHiragana(in.id());
++      // The engine answers with the whole sentence unconverted: keep it as shown
++      // (segments, then the English) until Japanese is typed again.
++      if (o.has_preedit() && !o.live_conversion() && !InConversion(o) &&
++          g_last_output.has_preedit() && !InConversion(g_last_output) &&
++          ReadingOf(o) == ReadingOf(g_last_output)) {
++        *o.mutable_preedit() = g_last_output.preedit();
++        o.set_live_conversion(g_last_output.live_conversion());
++        TraceLine("hiragana keeps segments");
++      }
++      *command.mutable_output() = o;
++      command.mutable_output()->set_consumed(true);
++      handled = true;
++    } else if (move_cursor && g_pending_resize_index >= 0 && in.id() == g_gboard_session &&
++               g_last_output.has_preedit()) {
++      const int index = g_pending_resize_index;
++      const int amount = g_pending_resize_amount;
++      g_pending_resize_index = -1;
++      g_pending_resize_amount = 0;
++      g_pending_focus = -1;
++      Output o = EnterConversionFixed(in.id(), g_last_output);
++      if (InConversion(o)) o = FocusSegment(in.id(), o, index);
++      if (InConversion(o) && FocusedIndex(o) == index) {
++        o = ResizeFocused(in.id(), o, amount);
++        TouchSegment(o, index);
++      }
++      g_segment_mode = InConversion(o);
++      *command.mutable_output() = o;
++      command.mutable_output()->set_consumed(true);
++      handled = true;
++    } else if (move_cursor && g_pending_focus >= 0 && in.id() == g_gboard_session &&
++        g_last_output.has_preedit()) {
++      Output o = EnterConversionFixed(in.id(), g_last_output);
++      if (InConversion(o)) o = FocusSegment(in.id(), o, g_pending_focus);
++      g_pending_focus = -1;
++      g_segment_mode = InConversion(o);
++      *command.mutable_output() = o;
++      command.mutable_output()->set_consumed(true);
++      handled = true;
++    } else if (move_cursor && g_segment_mode && in.id() == g_gboard_session) {
++      // Gboard follows up with cursor moves of its own: keep the focus.
++      *command.mutable_output() = g_last_output;
++      command.mutable_output()->clear_result();
++      command.mutable_output()->set_consumed(true);
++      handled = true;
++    } else if (move_cursor && in.id() == g_gboard_session &&
++               g_last_output.live_conversion() && g_last_output.has_preedit()) {
++      // A tap inside the sentence: Gboard's offset is in displayed characters.
++      const auto& p = g_last_output.preedit();
++      const size_t reading = DisplayToReading(p, in.command().cursor_position());
++      g_inner_tail = ReadingLength(p) - reading;
++      command.mutable_input()->mutable_command()->set_cursor_position(reading);
++      g_segment_mode = false;
++      g_pending_focus = -1;
++    } else if (move_cursor && in.id() == g_gboard_session &&
++               g_last_output.has_preedit() && !InConversion(g_last_output)) {
++      // Not converted (reading shown): displayed and reading offsets agree.
++      const size_t total = ReadingLength(g_last_output.preedit());
++      const size_t pos = std::min<size_t>(in.command().cursor_position(), total);
++      g_inner_tail = total - pos;
++      g_segment_mode = false;
++      g_pending_focus = -1;
++    } else if (submit_cand && g_segment_mode) {
++      command.mutable_input()->mutable_command()->set_type(SessionCommand::SELECT_CANDIDATE);
++      TouchSegment(g_last_output, FocusedIndex(g_last_output));
++    } else if (in.type() == Input::SEND_COMMAND && in.command().type() == SessionCommand::SUBMIT &&
++               in.id() == g_gboard_session && !g_fixed.empty() && !InConversion(g_last_output)) {
++      // Enter: commit the sentence as shown, fixed segments included.
++      *command.mutable_output() = SubmitSentence(in.id());
++      command.mutable_output()->set_consumed(true);
++      handled = true;
++    } else if (g_segment_mode && in.id() == g_gboard_session && in.type() == Input::SEND_KEY &&
++               in.has_key() && !in.key().has_special_key() &&
++               (in.key().has_key_code() || in.key().has_key_string()) &&
++               InConversion(g_last_output)) {
++      // Typing after picking or merging segments: in conversion the engine would
++      // commit the sentence. Keep what was fixed, go back to the reading, and let
++      // the key go on in live conversion (ShowFixed puts the fixed segments back).
++      CaptureFixed(g_last_output);
++      SendSpecial(in.id(), KeyEvent::BACKSPACE);  // Cancel in conversion
++      g_segment_mode = false;
++      g_pending_focus = -1;
++      g_inner_tail = 0;
++    } else if (in.id() == g_gboard_session && in.type() == Input::SEND_KEY && in.has_key() &&
++               !in.key().has_special_key() &&
++               (in.key().has_key_code() || in.key().has_key_string()) &&
++               g_last_output.zenz_live_correction_applied() && !g_zenz_segs.empty() &&
++               g_inner_tail == 0) {
++      // Typing on after a zenz correction: keep it. Its segments become fixed, and
++      // ShowFixed shows them before the live conversion of what follows.
++      g_fixed = g_zenz_segs;
++      g_fixed_total = 0;
++      for (const FixedSegment& f : g_fixed) g_fixed_total += CharLen(f.key);
++      g_touched.clear();
++      g_prefix_key.clear();
++      g_segment_mode = false;
++      g_pending_focus = -1;
++      g_pending_hiragana = false;
++      g_pending_submit = false;
++      g_pending_resize_index = -1;
++    } else if (!select_cand &&
++               (in.type() == Input::SEND_KEY || in.type() == Input::SEND_COMMAND)) {
++      g_segment_mode = false;
++      g_pending_focus = -1;
++      g_pending_hiragana = false;
++      g_pending_submit = false;
++      g_pending_resize_index = -1;
++    }
++    // A Japanese punctuation mark ends a Shift-English run: back to hiragana first,
++    // so the mark comes out as 、。 and the sentence goes on in Japanese.
++    if (!handled && IsPunctuationKey(in) && in.id() == g_gboard_session &&
++        g_last_output.has_preedit() && InTemporaryAscii(g_last_output)) {
++      SwitchToHiragana(in.id());
++    }
++  }
+   if (g_session_handler) {
+-    g_session_handler->EvalCommand(&command);
++    if (!handled) g_session_handler->EvalCommand(&command);
++    if (g_segment_mode && !InConversion(command.output())) g_segment_mode = false;
++    if (g_mozkey_bridge_mode) {
++      g_has_preedit[command.input().id()] = command.output().has_preedit();
++      const auto type = command.input().type();
++      if ((type == Input::SEND_KEY || type == Input::SEND_COMMAND) &&
++          command.input().id() != 0 && command.input().id() != g_probe_session) {
++        g_gboard_session = command.input().id();
++        // Keep Gboard's cursor where the user inserts, inside the sentence.
++        Output* out = command.mutable_output();
++        if (out->has_callback() && out->callback().has_session_command()) {
++          g_has_callback = true;
++          g_callback = out->callback().session_command();
++          g_callback_delay = static_cast<int>(out->callback().delay_millisec());
++          out->clear_callback();
++        } else if (type == Input::SEND_KEY) {
++          g_has_callback = false;  // a new key: the old request is stale
++        }
++        g_display_cursor = -1;
++        if (!out->has_preedit() || out->has_result()) {
++          ClearFixed();
++          g_zenz_baseline.clear();
++          g_zenz_segs.clear();
++        } else if (out->zenz_live_correction_applied()) {
++          if (!SegmentZenz(out)) {
++            TraceLine("zenz correction dropped: it changes a fixed segment");
++            const bool consumed = out->consumed();
++            *out = g_last_output;
++            out->clear_result();
++            out->set_consumed(consumed);
++          }
++        } else if (g_last_output.zenz_live_correction_applied() && !g_zenz_segs.empty() &&
++                   out->has_preedit() && !InConversion(*out) &&
++                   ReadingOf(*out) == ReadingOf(g_last_output)) {
++          // A key that typed nothing (Shift, a mode switch): the correction stays as shown.
++          auto* p = out->mutable_preedit();
++          p->clear_segment();
++          for (const FixedSegment& f : g_zenz_segs) AddSegment(p, f.value, f.key);
++          p->set_cursor(DisplayLength(*p));
++          out->set_zenz_live_correction_applied(true);
++          TraceLine("zenz correction kept");
++        } else if (!g_fixed.empty() && out->live_conversion()) {
++          ShowFixed(out);
++        } else if (!out->live_conversion() && out->has_preedit() && !InConversion(*out) &&
++                   InTemporaryAscii(*out) && g_last_output.has_preedit() &&
++                   !InConversion(g_last_output) && g_inner_tail == 0 &&
++                   out->preedit().cursor() >= DisplayLength(out->preedit())) {
++          KeepSegmentsBeforeAscii(out);
++        }
++        if (!out->has_preedit() || out->has_result()) {
++          g_inner_tail = 0;
++        } else if (g_inner_tail > 0 && out->live_conversion()) {
++          const size_t total = ReadingLength(out->preedit());
++          const size_t reading = total > g_inner_tail ? total - g_inner_tail : 0;
++          const size_t display = ReadingToDisplay(out->preedit(), reading);
++          out->mutable_preedit()->set_cursor(display);
++          g_display_cursor = static_cast<int>(display);
++        } else if (!InConversion(*out) &&
++                   out->preedit().cursor() < DisplayLength(out->preedit())) {
++          g_display_cursor = static_cast<int>(out->preedit().cursor());
++        }
++        if (out->has_preedit() && out->live_conversion() && !out->zenz_live_correction_applied()) {
++          // What zenz will be put back onto, as shown.
++          g_zenz_baseline.clear();
++          for (const auto& seg : out->preedit().segment()) {
++            g_zenz_baseline.push_back({SegmentKey(seg), seg.value()});
++          }
++          g_zenz_segs.clear();
++        }
++        g_last_output = command.output();
++      }
++      if (enter_submit && command.output().has_result()) {
++        g_enter_committed = true;
++      }
++    }
++    if (g_mozkey_bridge_mode) {
++      if (command.input().type() == Input::CREATE_SESSION) {
++        ReportLanguagePackLoaded(command.mutable_output());
++      }
++      AlignCandidatesForGboard(command.mutable_output());
++      DropEcho(command.mutable_output());
++      const auto t_done = std::chrono::steady_clock::now();
++      if (command.input().type() == Input::SEND_KEY || command.input().type() == Input::SEND_COMMAND) {
++        TraceLine(absl::StrCat(
++            "time wait_us=", std::chrono::duration_cast<std::chrono::microseconds>(t_locked - t_in).count(),
++            " work_us=", std::chrono::duration_cast<std::chrono::microseconds>(t_done - t_locked).count(),
++            " fixed=", g_fixed.size()));
++      }
++      TraceCommand(command);
++    }
+   } else {
+     LOG(DFATAL) << "Mozc session handler is not yet initialized";
+   }
+@@ -175,6 +1673,45 @@
+   return env->NewStringUTF(version.c_str());
+ }
+ 
++
++// ---- Mozkey bridge for a patched Gboard -------------------------------------
++// Gboard's Java class com.google.android.apps.inputmethod.libs.mozc.session.
++// MozcJni has the same native interface as Mozc's.  A patch calls
++// dev.mozkey.bridge.MozkeyBridge.bind() before Gboard loads its own engine;
++// nativeBind() registers this library's implementations on MozcJni so that
++// Gboard's Japanese input runs on Mozkey.  Gboard's data and profile paths are
++// ignored in favour of Mozkey's own dictionary and a separate profile.
++std::string g_mozkey_profile_dir;
++
++jboolean JNICALL mozkeyInitialize(JNIEnv* env, jclass clazz) { return true; }
++
++// The engine's config again, with Mozkey's settings over it (engine lock held).
++void ReapplyConfig() {
++  if (!g_session_handler) return;
++  mozc::commands::Command get;
++  get.mutable_input()->set_type(mozc::commands::Input::GET_CONFIG);
++  g_session_handler->EvalCommand(&get);
++  mozc::commands::Command set;
++  set.mutable_input()->set_type(mozc::commands::Input::SET_CONFIG);
++  *set.mutable_input()->mutable_config() = get.output().config();
++  ForceMozkeyConfig(set.mutable_input()->mutable_config());
++  g_session_handler->EvalCommand(&set);
++}
++
++jboolean JNICALL mozkeyOnPostLoad(JNIEnv* env, jclass clazz,
++                                  jstring gboard_profile_dir,
++                                  jstring gboard_data_path) {
++  if (g_session_handler) {
++    return true;
++  }
++  SystemUtil::SetUserProfileDirectory(g_mozkey_profile_dir);
++  g_session_handler =
++      std::make_unique<SessionHandler>(CreateMobileEngine(g_mozkey_data_path));
++  LOG(INFO) << "Mozkey bridge: engine created from " << g_mozkey_data_path;
++  // Apply Mozkey's settings even if Gboard never sends SET_CONFIG.
++  ReapplyConfig();
++  return g_session_handler != nullptr;
++}
+ }  // namespace
+ }  // namespace jni
+ }  // namespace mozc
+@@ -204,6 +1741,163 @@
+   return true;
+ }
+ 
++static jbyteArray Utf8Bytes(JNIEnv* env, const std::string& s) {
++  jbyteArray a = env->NewByteArray(s.size());
++  env->SetByteArrayRegion(a, 0, s.size(), reinterpret_cast<const jbyte*>(s.data()));
++  return a;
++}
++
++JNIEXPORT jbyteArray JNICALL Java_dev_mozkey_bridge_MozkeyBridge_nativeSegments(
++    JNIEnv* env, jclass clazz) {
++  std::lock_guard<std::mutex> lock(mozc::jni::g_engine_mutex);
++  return Utf8Bytes(env, mozc::jni::DescribePreedit(mozc::jni::g_last_output));
++}
++
++JNIEXPORT jbyteArray JNICALL Java_dev_mozkey_bridge_MozkeyBridge_nativeAnalyze(
++    JNIEnv* env, jclass clazz) {
++  // Analyze takes the engine lock itself, one step at a time.
++  return Utf8Bytes(env, mozc::jni::Analyze());
++}
++
++JNIEXPORT jbyteArray JNICALL Java_dev_mozkey_bridge_MozkeyBridge_nativeSelect(
++    JNIEnv* env, jclass clazz, jint index, jbyteArray value) {
++  const jsize n = env->GetArrayLength(value);
++  std::string v(n, '\0');
++  env->GetByteArrayRegion(value, 0, n, reinterpret_cast<jbyte*>(v.data()));
++  std::lock_guard<std::mutex> lock(mozc::jni::g_engine_mutex);
++  return Utf8Bytes(env, mozc::jni::SelectInSegment(index, v));
++}
++
++JNIEXPORT jboolean JNICALL Java_dev_mozkey_bridge_MozkeyBridge_nativeTemporaryAscii(
++    JNIEnv* env, jclass clazz) {
++  std::lock_guard<std::mutex> lock(mozc::jni::g_engine_mutex);
++  return mozc::jni::g_last_output.has_preedit() &&
++         mozc::jni::InTemporaryAscii(mozc::jni::g_last_output);
++}
++
++JNIEXPORT void JNICALL Java_dev_mozkey_bridge_MozkeyBridge_nativeRequestSubmit(
++    JNIEnv* env, jclass clazz, jboolean on) {
++  std::lock_guard<std::mutex> lock(mozc::jni::g_engine_mutex);
++  mozc::jni::g_pending_submit = on;
++  mozc::jni::MarkPending();
++}
++
++JNIEXPORT jint JNICALL Java_dev_mozkey_bridge_MozkeyBridge_nativeTakeEdgeMove(
++    JNIEnv* env, jclass clazz) {
++  std::lock_guard<std::mutex> lock(mozc::jni::g_engine_mutex);
++  const int m = mozc::jni::g_edge_move;
++  mozc::jni::g_edge_move = 0;
++  return m;
++}
++
++JNIEXPORT jint JNICALL Java_dev_mozkey_bridge_MozkeyBridge_nativeDisplayCursor(
++    JNIEnv* env, jclass clazz) {
++  std::lock_guard<std::mutex> lock(mozc::jni::g_engine_mutex);
++  return mozc::jni::g_display_cursor;
++}
++
++JNIEXPORT void JNICALL Java_dev_mozkey_bridge_MozkeyBridge_nativeTapCursor(
++    JNIEnv* env, jclass clazz, jint offset) {
++  std::lock_guard<std::mutex> lock(mozc::jni::g_engine_mutex);
++  mozc::jni::g_tap_cursor = offset;
++}
++
++JNIEXPORT void JNICALL Java_dev_mozkey_bridge_MozkeyBridge_nativeRequestHiragana(
++    JNIEnv* env, jclass clazz, jboolean on) {
++  std::lock_guard<std::mutex> lock(mozc::jni::g_engine_mutex);
++  mozc::jni::g_pending_hiragana = on;
++  mozc::jni::MarkPending();
++}
++
++JNIEXPORT void JNICALL Java_dev_mozkey_bridge_MozkeyBridge_nativeRequestFocus(
++    JNIEnv* env, jclass clazz, jint index) {
++  std::lock_guard<std::mutex> lock(mozc::jni::g_engine_mutex);
++  mozc::jni::g_pending_focus = index;
++  mozc::jni::MarkPending();
++}
++
++JNIEXPORT jint JNICALL Java_dev_mozkey_bridge_MozkeyBridge_nativeTakeCallbackDelay(
++    JNIEnv* env, jclass clazz) {
++  std::lock_guard<std::mutex> lock(mozc::jni::g_engine_mutex);
++  const int d = mozc::jni::g_has_callback ? mozc::jni::g_callback_delay : -1;
++  mozc::jni::g_callback_delay = -1;
++  return d;
++}
++
++JNIEXPORT void JNICALL Java_dev_mozkey_bridge_MozkeyBridge_nativeRequestCallback(
++    JNIEnv* env, jclass clazz, jboolean on) {
++  std::lock_guard<std::mutex> lock(mozc::jni::g_engine_mutex);
++  mozc::jni::g_pending_callback = on;
++  mozc::jni::MarkPending();
++}
++
++// Mozkey settings: UTF-8 lines "config_field=value".
++JNIEXPORT void JNICALL Java_dev_mozkey_bridge_MozkeyBridge_nativeSetSettings(
++    JNIEnv* env, jclass clazz, jbyteArray text) {
++  const jsize n = env->GetArrayLength(text);
++  std::string t(n, '\0');
++  env->GetByteArrayRegion(text, 0, n, reinterpret_cast<jbyte*>(t.data()));
++  std::vector<std::pair<std::string, std::string>> settings;
++  size_t pos = 0;
++  while (pos < t.size()) {
++    size_t end = t.find('\n', pos);
++    if (end == std::string::npos) end = t.size();
++    const std::string line = t.substr(pos, end - pos);
++    const size_t eq = line.find('=');
++    if (eq != std::string::npos) settings.emplace_back(line.substr(0, eq), line.substr(eq + 1));
++    pos = end + 1;
++  }
++  {
++    std::lock_guard<std::mutex> lock(mozc::jni::g_settings_mutex);
++    mozc::jni::g_settings = std::move(settings);
++  }
++  std::lock_guard<std::mutex> lock(mozc::jni::g_engine_mutex);
++  mozc::jni::ReapplyConfig();
++  mozc::jni::TraceLine(absl::StrCat("settings applied: ", t.size(), " bytes"));
++}
++
++JNIEXPORT void JNICALL Java_dev_mozkey_bridge_MozkeyBridge_nativeSetZenzRuntime(
++    JNIEnv* env, jclass clazz, jstring lib_path, jstring model_path, jint threads) {
++  mozc::session::SetZenzAndroidRuntime(mozc::jni::JstringToCcString(env, lib_path),
++                                       mozc::jni::JstringToCcString(env, model_path), threads);
++}
++
++JNIEXPORT void JNICALL Java_dev_mozkey_bridge_MozkeyBridge_nativeRequestResize(
++    JNIEnv* env, jclass clazz, jint index, jint amount) {
++  std::lock_guard<std::mutex> lock(mozc::jni::g_engine_mutex);
++  mozc::jni::g_pending_resize_index = index;
++  mozc::jni::MarkPending();
++  mozc::jni::g_pending_resize_amount = amount;
++}
++
++JNIEXPORT jboolean JNICALL Java_dev_mozkey_bridge_MozkeyBridge_nativeTakeEnterCommit(
++    JNIEnv* env, jclass clazz) {
++  return mozc::jni::g_enter_committed.exchange(false) ? JNI_TRUE : JNI_FALSE;
++}
++
++JNIEXPORT jboolean JNICALL Java_dev_mozkey_bridge_MozkeyBridge_nativeBind(
++    JNIEnv* env, jclass clazz, jclass target, jstring data_path,
++    jstring profile_dir) {
++  if (!env || !target) {
++    return false;
++  }
++  mozc::jni::g_mozkey_bridge_mode = true;
++  mozc::jni::g_mozkey_data_path = mozc::jni::JstringToCcString(env, data_path);
++  mozc::jni::g_mozkey_profile_dir =
++      mozc::jni::JstringToCcString(env, profile_dir);
++  const JNINativeMethod methods[] = {
++      {"initialize", "()Z",
++       reinterpret_cast<void*>(&mozc::jni::mozkeyInitialize)},
++      {"evalCommand", "([B)[B",
++       reinterpret_cast<void*>(&mozc::jni::evalCommand)},
++      {"onPostLoad", "(Ljava/lang/String;Ljava/lang/String;)Z",
++       reinterpret_cast<void*>(&mozc::jni::mozkeyOnPostLoad)},
++      {"getDataVersion", "()Ljava/lang/String;",
++       reinterpret_cast<void*>(&mozc::jni::getDataVersion)},
++  };
++  return env->RegisterNatives(target, methods, std::size(methods)) == 0;
++}
++
+ }  // extern "C"
+ 
+ #endif  // __ANDROID__
+diff --git a/src/composer/composer.cc b/src/composer/composer.cc
+--- a/src/composer/composer.cc
++++ b/src/composer/composer.cc
+@@ -1467,8 +1467,9 @@
+         // "、" should be "，" if the previous character is alphanumerics.
+         // character are both alphanumerics.
+         // Previous char should exist and be a number.
+-        const bool lhs_check =
+-            (i > 0 && IsAlphabetOrNumber(char_scripts[i - 1]));
++        // Mozkey: only after a number (1，000 / 3．14). After a word ("iPhone、")
++        // the mark stays Japanese, as an English word inside a Japanese sentence.
++        const bool lhs_check = (i > 0 && char_scripts[i - 1] == NUMBER);
+         // JA_COMMA should be transformed to COMMA.
+         if (lhs_check) {
+           CharacterFormManager::GetCharacterFormManager()->ConvertPreeditString(
+@@ -1482,8 +1483,9 @@
+         // "。" should be "．" if the previous character and the next
+         // character are both alphanumerics.
+         // Previous char should exist and be a number.
+-        const bool lhs_check =
+-            (i > 0 && IsAlphabetOrNumber(char_scripts[i - 1]));
++        // Mozkey: only after a number (1，000 / 3．14). After a word ("iPhone、")
++        // the mark stays Japanese, as an English word inside a Japanese sentence.
++        const bool lhs_check = (i > 0 && char_scripts[i - 1] == NUMBER);
+         // JA_PERIOD should be transformed to PERIOD.
+         if (lhs_check) {
+           CharacterFormManager::GetCharacterFormManager()->ConvertPreeditString(
+diff --git a/src/engine/engine_output.cc b/src/engine/engine_output.cc
+--- a/src/engine/engine_output.cc
++++ b/src/engine/engine_output.cc
+@@ -138,6 +138,10 @@
+     candidate_word_proto->set_num_segments_in_candidate(
+         segment_candidate.inner_segment_boundary.size());
+   }
++
++  // Mozkey Android: exposes the ranking cost so that the client can estimate
++  // how confident the top candidate of each segment is.
++  candidate_word_proto->set_cost(segment_candidate.cost);
+ 
+ #ifndef NDEBUG
+   candidate_word_proto->set_log(segment_candidate.DebugString() +
+diff --git a/src/protocol/candidate_window.proto b/src/protocol/candidate_window.proto
+--- a/src/protocol/candidate_window.proto
++++ b/src/protocol/candidate_window.proto
+@@ -195,6 +195,8 @@
+   optional int32 num_segments_in_candidate = 7;
+   // Debug log for this candidate word.
+   optional string log = 100;
++  // Mozkey Android: ranking cost of the candidate (lower is better).
++  optional int32 cost = 1001;
+ }
+ 
+ message CandidateList {
+diff --git a/src/protocol/config.proto b/src/protocol/config.proto
+--- a/src/protocol/config.proto
++++ b/src/protocol/config.proto
+@@ -406,6 +406,19 @@
+   // Use asynchronous zenz live correction after normal live conversion.
+   // Mozkey enables this by default in ConfigHandler.
+   optional bool use_zenz_live_correction = 1003 [default = false];
++
++  // When true (default), an uppercase ASCII key typed during live conversion
++  // commits the live text first and starts a fresh ASCII composition. Hosts
++  // that keep the sentence rewritable (Mozkey bridge) set this to false so the
++  // ASCII run joins the same composition.
++  optional bool commit_live_conversion_before_shift_ascii = 1500
++      [default = true];
++
++  // When true, live conversion keeps running while the cursor is inside the
++  // composition (insertion in the middle of a rewritable sentence). Mozkey
++  // bridge only; the client maps the cursor between reading and display.
++  optional bool allow_live_conversion_with_inner_cursor = 1501
++      [default = false];
+ 
+   // Debounce in milliseconds before submitting a zenz live correction request
+   // after normal live conversion has been computed. Normally the Mozc result is
+diff --git a/src/session/BUILD.bazel b/src/session/BUILD.bazel
+--- a/src/session/BUILD.bazel
++++ b/src/session/BUILD.bazel
+@@ -92,6 +92,7 @@
+     name = "zenz_segment_projection",
+     srcs = ["zenz_segment_projection.cc"],
+     hdrs = ["zenz_segment_projection.h"],
++    visibility = ["//android/jni:__pkg__"],
+     deps = [
+         "//base:util",
+         "@com_google_absl//absl/strings",
+@@ -211,6 +212,7 @@
+         "zenz_unix_socket_client.h",
+     ],
+     visibility = [
++        "//android/jni:__pkg__",
+         "//evaluation/candidates_diff_checker:__pkg__",
+     ],
+     deps = [
+diff --git a/src/session/session.cc b/src/session/session.cc
+--- a/src/session/session.cc
++++ b/src/session/session.cc
+@@ -1212,6 +1212,12 @@
+                  kMaxLiveConversionMinKeyLength));
+ }
+ 
++// Live conversion normally needs the cursor at the end of the composition.
++bool LiveConversionCursorAllowed(const ImeContext& context) {
++  return context.composer().GetLength() == context.composer().GetCursor() ||
++         context.GetConfig().allow_live_conversion_with_inner_cursor();
++}
++
+ bool ShouldExposePreLiveConversionReading(const ImeContext& context) {
+   const config::Config& config = context.GetConfig();
+   if (!config.use_live_conversion() ||
+@@ -1230,8 +1236,7 @@
+     return false;
+   }
+ 
+-  const size_t length = context.composer().GetLength();
+-  if (length != context.composer().GetCursor()) {
++  if (!LiveConversionCursorAllowed(context)) {
+     return false;
+   }
+ 
+@@ -1706,6 +1711,10 @@
+     const config::Config& config,
+     const composer::Composer& composer,
+     const commands::KeyEvent& key_event) {
++  if (!config.commit_live_conversion_before_shift_ascii()) {
++    return false;
++  }
++
+   if (config.shift_key_mode_switch() !=
+       config::Config::ASCII_INPUT_MODE) {
+     return false;
+@@ -4687,13 +4696,14 @@
+   }
+ 
+   const size_t length = context_->composer().GetLength();
++  (void)length;
+   const std::string live_conversion_key =
+       context_->composer().GetQueryForConversion();
+ 
+   if (ShouldSkipLiveConversionForCompositionKey(
+           live_conversion_key,
+           GetLiveConversionMinKeyLength(context_->GetConfig())) ||
+-      length != context_->composer().GetCursor()) {
++      !LiveConversionCursorAllowed(*context_)) {
+     return false;
+   }
+ 
+@@ -5486,7 +5496,8 @@
+       ShouldSkipLiveConversionForCompositionKey(
+           key,
+           GetLiveConversionMinKeyLength(context_->GetConfig()));
+-  const bool cursor_at_end = length == context_->composer().GetCursor();
++  const bool cursor_at_end = LiveConversionCursorAllowed(*context_);
++  (void)length;
+ 
+   if (should_skip_live_conversion || !cursor_at_end) {
+ 
+@@ -5630,7 +5641,8 @@
+       ShouldSkipLiveConversionForCompositionKey(
+           current_key,
+           GetLiveConversionMinKeyLength(context_->GetConfig()));
+-  const bool cursor_at_end = length == context_->composer().GetCursor();
++  const bool cursor_at_end = LiveConversionCursorAllowed(*context_);
++  (void)length;
+ 
+   if (should_skip_live_conversion || !cursor_at_end) {
+ 
+@@ -11006,6 +11018,21 @@
+ }
+ 
+ bool Session::MoveCursorTo(commands::Command* command) {
++  if (context_->GetConfig().allow_live_conversion_with_inner_cursor() &&
++      (live_conversion_active_ || live_conversion_pending_)) {
++    // Insertion inside a live-converted sentence: move the composer's cursor
++    // and keep the sentence converted.
++    command->mutable_output()->set_consumed(true);
++    CancelLiveConversionForEditing();
++    context_->mutable_composer()->MoveCursorTo(
++        command->input().command().cursor_position());
++    ClearUndoContext();
++    if (MaybeStartLiveConversionAfterEditing(command)) {
++      return true;
++    }
++    OutputComposition(command);
++    return true;
++  }
+   // This method moves the cursor *inside* the composition text.
+   // Therefore on PRECOMPOSITION state, where there is no composition text,
+   // this method shouldn't consume the event but send back it to the client.
+diff --git a/src/session/zenz_client_factory.cc b/src/session/zenz_client_factory.cc
+--- a/src/session/zenz_client_factory.cc
++++ b/src/session/zenz_client_factory.cc
+@@ -30,6 +30,16 @@
+ #include "base/system_util.h"
+ #include "session/zenz_linux_scorer_launch_manager.h"
+ #endif  // __linux__ && !__ANDROID__
++
++#if defined(__ANDROID__)
++#include <dlfcn.h>
++
++#include <algorithm>
++#include <atomic>
++#include <vector>
++
++#include "absl/time/clock.h"
++#endif  // __ANDROID__
+ 
+ #include "session/zenz_live_corrector.h"
+ #include "session/zenz_named_pipe_client.h"
+@@ -132,7 +142,116 @@
+ 
+ #endif  // __linux__ && !__ANDROID__
+ 
++#if defined(__ANDROID__)
++
++// Android: zenz runs in process. libzenz.so (llama.cpp + a small C API) and the
++// model are files the app unpacks; the bridge tells where they are.
++std::mutex g_android_mutex;
++std::string g_android_lib_path;
++std::string g_android_model_path;
++int g_android_threads = 4;
++
++using ZenzOpenFn = int (*)(const char*, int);
++using ZenzGenerateFn = int (*)(const char*, int, int, const std::atomic<int>*, char*, int);
++
++struct AndroidRuntime {
++  bool tried = false;
++  bool ok = false;
++  ZenzGenerateFn generate = nullptr;
++};
++
++AndroidRuntime& Runtime() {
++  static AndroidRuntime runtime;
++  return runtime;
++}
++
++// Loads libzenz.so and the model once (on the corrector's worker thread).
++ZenzGenerateFn LoadAndroidRuntime() {
++  std::lock_guard<std::mutex> lock(g_android_mutex);
++  AndroidRuntime& r = Runtime();
++  if (r.tried) return r.ok ? r.generate : nullptr;
++  if (g_android_lib_path.empty() || g_android_model_path.empty()) return nullptr;
++  r.tried = true;
++  void* handle = dlopen(g_android_lib_path.c_str(), RTLD_NOW | RTLD_LOCAL);
++  if (handle == nullptr) return nullptr;
++  auto open = reinterpret_cast<ZenzOpenFn>(dlsym(handle, "zenz_open"));
++  r.generate = reinterpret_cast<ZenzGenerateFn>(dlsym(handle, "zenz_generate"));
++  if (open == nullptr || r.generate == nullptr) return nullptr;
++  r.ok = open(g_android_model_path.c_str(), g_android_threads) == 0;
++  return r.ok ? r.generate : nullptr;
++}
++
++std::string TruncateChars(std::string text, uint32_t max_chars) {
++  size_t chars = 0;
++  for (size_t i = 0; i < text.size(); ++i) {
++    if ((static_cast<unsigned char>(text[i]) & 0xC0) != 0x80 && chars++ == max_chars) {
++      text.resize(i);
++      break;
++    }
++  }
++  return text;
++}
++
++class ZenzAndroidClient : public ZenzClient {
++ public:
++  bool IsAvailable() const override {
++    std::lock_guard<std::mutex> lock(g_android_mutex);
++    const AndroidRuntime& r = Runtime();
++    if (r.tried) return r.ok;
++    return !g_android_lib_path.empty() && !g_android_model_path.empty();
++  }
++
++  ZenzLiveResponse Convert(const ZenzLiveRequest& request) override {
++    ZenzLiveResponse response;
++    response.generation = request.generation;
++    response.key = request.key;
++    const absl::Time start = absl::Now();
++    const ZenzGenerateFn generate = LoadAndroidRuntime();
++    if (generate == nullptr) {
++      response.debug = "android_runtime_unavailable";
++      return response;
++    }
++    std::atomic<int> cancel{0};
++    ScopedInterrupt interrupt(*this, [&cancel] { cancel.store(1); });
++    const uint32_t max_chars = request.max_output_chars == 0 ? 128 : request.max_output_chars;
++    std::vector<char> out(max_chars * 4 + 64);
++    // The tokenizer is per character: tokens ~ characters.
++    const int n = generate(request.prompt.c_str(), static_cast<int>(max_chars) + 4,
++                           static_cast<int>(std::max<uint32_t>(request.timeout_msec, 1)), &cancel,
++                           out.data(), static_cast<int>(out.size()));
++    response.latency = absl::Now() - start;
++    if (n == -5) {
++      response.timeout = true;
++      response.debug = "android_timeout";
++      return response;
++    }
++    if (n < 0) {
++      response.debug = n == -4 ? "android_cancelled" : "android_generate_failed";
++      return response;
++    }
++    std::string value(out.data(), n);
++    const size_t b = value.find_first_not_of(" \t");
++    const size_t e = value.find_last_not_of(" \t");
++    value = b == std::string::npos ? "" : value.substr(b, e - b + 1);
++    response.value = TruncateChars(std::move(value), max_chars);
++    response.ok = !response.value.empty();
++    response.debug = response.ok ? "android_ok" : "android_empty";
++    return response;
++  }
++};
++
++#endif  // __ANDROID__
++
+ }  // namespace
++
++#if defined(__ANDROID__)
++void SetZenzAndroidRuntime(std::string lib_path, std::string model_path, int threads) {
++  std::lock_guard<std::mutex> lock(g_android_mutex);
++  g_android_lib_path = std::move(lib_path);
++  g_android_model_path = std::move(model_path);
++  g_android_threads = threads > 0 ? threads : 4;
++}
++#endif  // __ANDROID__
+ 
+ #if defined(__linux__) && !defined(__ANDROID__)
+ namespace internal {
+@@ -169,6 +288,8 @@
+           kLinuxScorerLauncher,
+       }));
+   return MakeLinuxZenzClient(socket_path, manager);
++#elif defined(__ANDROID__)
++  return std::make_unique<ZenzAndroidClient>();
+ #else
+   return std::make_unique<ZenzNamedPipeClient>();
+ #endif  // __APPLE__ && TARGET_OS_OSX
+diff --git a/src/session/zenz_client_factory.h b/src/session/zenz_client_factory.h
+--- a/src/session/zenz_client_factory.h
++++ b/src/session/zenz_client_factory.h
+@@ -25,6 +25,12 @@
+ // launcher. Other platforms retain the unavailable named-pipe fallback.
+ std::unique_ptr<ZenzClient> CreateZenzClient();
+ 
++#if defined(__ANDROID__)
++// Android: where the app unpacked libzenz.so and the zenz model. Until this is
++// called, the in-process client reports itself unavailable.
++void SetZenzAndroidRuntime(std::string lib_path, std::string model_path, int threads);
++#endif  // __ANDROID__
++
+ #if defined(__linux__) && !defined(__ANDROID__)
+ namespace internal {
+ // Test-only explicit path seam. Production never calls this entry point and

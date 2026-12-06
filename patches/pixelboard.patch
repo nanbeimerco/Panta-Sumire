@@ -1,0 +1,58 @@
+diff --git a/pixelboard-patches/patches/src/main/kotlin/com/akshaykadam/pixelboard/patches/shared/Constants.kt b/pixelboard-patches/patches/src/main/kotlin/com/akshaykadam/pixelboard/patches/shared/Constants.kt
+--- a/pixelboard-patches/patches/src/main/kotlin/com/akshaykadam/pixelboard/patches/shared/Constants.kt
++++ b/pixelboard-patches/patches/src/main/kotlin/com/akshaykadam/pixelboard/patches/shared/Constants.kt
+@@ -4,7 +4,7 @@
+ 
+ internal object Constants {
+     const val GBOARD_PACKAGE_NAME = "com.google.android.inputmethod.latin"
+-    const val GBOARD_PATCHED_PACKAGE_NAME = "com.akshaykadam.pixelboard"
++    const val GBOARD_PATCHED_PACKAGE_NAME = "dev.mozkey.pixelboard"
+     const val GBOARD_PATCH_AUTHOR = "Akshay Kadam"
+     const val GBOARD_PATCH_AUTHOR_URL = "https://github.com/Akshayykadam"
+     const val GBOARD_PATCH_REPOSITORY_URL = "https://github.com/Akshayykadam/PixelBoard"
+diff --git a/pixelboard-patches/patches/src/main/kotlin/com/akshaykadam/pixelboard/patches/gboard/features/packagerename/GboardPackageRenameResourcePatch.kt b/pixelboard-patches/patches/src/main/kotlin/com/akshaykadam/pixelboard/patches/gboard/features/packagerename/GboardPackageRenameResourcePatch.kt
+--- a/pixelboard-patches/patches/src/main/kotlin/com/akshaykadam/pixelboard/patches/gboard/features/packagerename/GboardPackageRenameResourcePatch.kt
++++ b/pixelboard-patches/patches/src/main/kotlin/com/akshaykadam/pixelboard/patches/gboard/features/packagerename/GboardPackageRenameResourcePatch.kt
+@@ -653,6 +653,6 @@
+ )
+ 
+ private const val DOUBLE_PREFIX =
+-    "com.akshaykadam.com.akshaykadam.pixelboard"
++    "dev.mozkey.dev.mozkey.pixelboard"
+ 
+ private const val REQUIRED_SPLITS_METADATA = "com.android.vending.splits.required"
+diff --git a/pixelboard-patches/extensions/extension/src/main/java/com/akshaykadam/pixelboard/extension/advancedvoice/GboardAdvancedVoiceSettingsFeature.java b/pixelboard-patches/extensions/extension/src/main/java/com/akshaykadam/pixelboard/extension/advancedvoice/GboardAdvancedVoiceSettingsFeature.java
+--- a/pixelboard-patches/extensions/extension/src/main/java/com/akshaykadam/pixelboard/extension/advancedvoice/GboardAdvancedVoiceSettingsFeature.java
++++ b/pixelboard-patches/extensions/extension/src/main/java/com/akshaykadam/pixelboard/extension/advancedvoice/GboardAdvancedVoiceSettingsFeature.java
+@@ -413,6 +413,7 @@
+         addPackageName(packageNames, context == null ? null : context.getPackageName());
+         addPackageName(packageNames, "com.google.android.inputmethod.latin");
+         addPackageName(packageNames, "com.akshaykadam.pixelboard");
++        addPackageName(packageNames, "dev.mozkey.pixelboard");
+         return packageNames;
+     }
+ 
+diff --git a/pixelboard-patches/extensions/extension/src/main/java/com/akshaykadam/pixelboard/extension/settings/GboardPatchesSettingsActivity.java b/pixelboard-patches/extensions/extension/src/main/java/com/akshaykadam/pixelboard/extension/settings/GboardPatchesSettingsActivity.java
+--- a/pixelboard-patches/extensions/extension/src/main/java/com/akshaykadam/pixelboard/extension/settings/GboardPatchesSettingsActivity.java
++++ b/pixelboard-patches/extensions/extension/src/main/java/com/akshaykadam/pixelboard/extension/settings/GboardPatchesSettingsActivity.java
+@@ -124,7 +124,7 @@
+     private static final String GBOARD_PACKAGE_STABLE =
+             "com.google.android.inputmethod.latin";
+     private static final String GBOARD_PACKAGE_REVERSED_DEV =
+-            "com.akshaykadam.pixelboard";
++            "dev.mozkey.pixelboard";
+     private static final String LIVE_TRANSCRIBE_PACKAGE_NAME =
+             "com.google.audio.hearing.visualization.accessibility.scribe";
+     private static final String SPEECH_SERVICES_PACKAGE_NAME =
+diff --git a/pixelboard-patches/extensions/extension/src/main/java/com/akshaykadam/pixelboard/extension/writingtools/GboardAiWritingToolsRuntime.java b/pixelboard-patches/extensions/extension/src/main/java/com/akshaykadam/pixelboard/extension/writingtools/GboardAiWritingToolsRuntime.java
+--- a/pixelboard-patches/extensions/extension/src/main/java/com/akshaykadam/pixelboard/extension/writingtools/GboardAiWritingToolsRuntime.java
++++ b/pixelboard-patches/extensions/extension/src/main/java/com/akshaykadam/pixelboard/extension/writingtools/GboardAiWritingToolsRuntime.java
+@@ -411,7 +411,7 @@
+     static final String ALL_LANGUAGES_ALLOWLIST_VALUE = "*";
+     static final String MODELESS_SMART_EDIT_REGEX_VERSION = "v3";
+     static final String RENAMED_GBOARD_PACKAGE =
+-            "com.akshaykadam.pixelboard";
++            "dev.mozkey.pixelboard";
+     static final String PROOFREAD_MODEL_CONFIG =
+             "202408051448_prod_sd_config";
+     static final String TEXT_STYLIZATION_MODEL_CONFIG =

@@ -1,0 +1,36 @@
+# Build outputs & caches
+.gradle/
+build/
+**/build/
+native-build/zenz/build/
+native-build/bridge/out/
+native-build/bridge/out-*/
+*.log
+
+# Compiled binaries, dex, models, and APKs
+*.apk
+*.apk.idsig
+*.class
+*.dex
+*.dex.patched
+*.so
+*.a
+*.o
+*.data
+*.gguf
+*.mpp
+*.keystore
+*.jks
+
+# Upstream / external source trees (fetched and patched during build)
+PixelBoard-main/
+mozkey-main/
+native-build/zenz/llama.cpp/
+
+# Local IDE & OS files
+.idea/
+.vscode/
+*.iml
+local.properties
+.DS_Store
+Thumbs.db
